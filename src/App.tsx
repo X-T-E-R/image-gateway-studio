@@ -159,19 +159,7 @@ function AdminApp() {
   return (
     <>
       <main className="min-h-screen bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
-        <div className="safe-area-x mx-auto max-w-7xl px-4 py-6">
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="text-xs font-semibold uppercase tracking-[0.24em] text-blue-500">Managed Gateway</div>
-              <h1 className="mt-1 text-2xl font-black tracking-tight">管理员控制台</h1>
-              <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">配置 Provider、API Key、队列、邀请、OIDC、用户额度和统计。</p>
-            </div>
-            <a className="rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-200 dark:hover:bg-white/[0.08]" href="/">
-              返回 playground
-            </a>
-          </div>
-          <AdminPanel surface="admin" />
-        </div>
+        <AdminPanel surface="admin" />
       </main>
       <Toast />
     </>
@@ -182,15 +170,33 @@ function ManagedGateShell(props: { children: React.ReactNode }) {
   return (
     <>
       <main className="min-h-screen bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
-        <div className="safe-area-x mx-auto flex min-h-screen max-w-3xl items-center px-4 py-8">
-          <div className="w-full space-y-4">
+        <div className="safe-area-x mx-auto grid min-h-screen max-w-6xl items-center gap-8 px-4 py-8 lg:grid-cols-[minmax(0,0.95fr)_minmax(360px,440px)]">
+          <section className="space-y-7">
             <div>
-              <div className="text-xs font-semibold uppercase tracking-[0.24em] text-blue-500">Managed Gateway</div>
-              <h1 className="mt-2 text-3xl font-black tracking-tight">登录后开始生成图片</h1>
-              <p className="mt-2 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
-                使用你的账号进入 playground。服务连接已由管理员准备好，登录后可以直接提交生成任务。
+              <div className="text-xs font-semibold uppercase tracking-[0.24em] text-blue-500">GPT Image Playground</div>
+              <h1 className="mt-3 max-w-2xl text-4xl font-black tracking-tight text-gray-950 dark:text-white sm:text-5xl">
+                登录后直接开始生成图片
+              </h1>
+              <p className="mt-4 max-w-xl text-sm leading-7 text-gray-600 dark:text-gray-300">
+                使用团队账号进入 playground。服务连接与额度由管理员维护，你只需要登录、提交提示词、查看生成结果。
               </p>
             </div>
+            <div className="grid gap-3 text-sm text-gray-600 dark:text-gray-300 sm:grid-cols-3 lg:max-w-2xl">
+              <div className="rounded-2xl border border-gray-200/70 bg-white/70 p-4 shadow-sm dark:border-white/[0.08] dark:bg-white/[0.04]">
+                <div className="font-bold text-gray-900 dark:text-gray-100">1. 登录账号</div>
+                <p className="mt-2 text-xs leading-relaxed">使用邮箱密码，或按组织要求使用单点登录。</p>
+              </div>
+              <div className="rounded-2xl border border-gray-200/70 bg-white/70 p-4 shadow-sm dark:border-white/[0.08] dark:bg-white/[0.04]">
+                <div className="font-bold text-gray-900 dark:text-gray-100">2. 输入提示词</div>
+                <p className="mt-2 text-xs leading-relaxed">进入首页后即可提交生成任务，无需额外配置。</p>
+              </div>
+              <div className="rounded-2xl border border-gray-200/70 bg-white/70 p-4 shadow-sm dark:border-white/[0.08] dark:bg-white/[0.04]">
+                <div className="font-bold text-gray-900 dark:text-gray-100">3. 使用额度</div>
+                <p className="mt-2 text-xs leading-relaxed">账号额度会随任务消耗更新，不足时联系管理员。</p>
+              </div>
+            </div>
+          </section>
+          <div className="w-full">
             {props.children}
           </div>
         </div>
@@ -250,17 +256,27 @@ function MiniField(props: {
   onChange: (value: string) => void
   type?: string
   placeholder?: string
+  id?: string
+  name?: string
+  autoComplete?: string
+  help?: string
+  required?: boolean
 }) {
   return (
     <label className="block">
       <span className="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">{props.label}</span>
       <input
+        id={props.id}
+        name={props.name}
         type={props.type ?? 'text'}
         value={props.value}
         placeholder={props.placeholder}
+        autoComplete={props.autoComplete}
+        required={props.required}
         onChange={(event) => props.onChange(event.target.value)}
         className="w-full rounded-xl border border-gray-200/70 bg-white/70 px-3 py-2 text-sm text-gray-800 outline-none transition focus:border-blue-300 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-100 dark:focus:border-blue-500/60"
       />
+      {props.help && <span className="mt-1 block text-xs leading-relaxed text-gray-400 dark:text-gray-500">{props.help}</span>}
     </label>
   )
 }
@@ -280,6 +296,7 @@ function ManagedLoginGate(props: { auth: AuthMeResponse, onAuthChange: () => voi
   const [loginForm, setLoginForm] = useState({ email: '', password: '' })
   const [registerForm, setRegisterForm] = useState({ email: '', name: '', password: '', inviteCode: '' })
   const [oidcInviteCode, setOidcInviteCode] = useState('')
+  const [mode, setMode] = useState<'login' | 'register'>('login')
 
   async function run(action: () => Promise<unknown>) {
     setBusy(true)
@@ -297,50 +314,139 @@ function ManagedLoginGate(props: { auth: AuthMeResponse, onAuthChange: () => voi
   }
 
   return (
-    <div className="space-y-4">
-      <StatusCard
-        title="欢迎回来"
-        description="输入邮箱和密码，或使用组织登录。新成员可以用邀请注册。"
-      />
-      <section className="rounded-3xl border border-gray-200/70 bg-white/80 p-5 shadow-sm dark:border-white/[0.08] dark:bg-white/[0.04]">
-        <h2 className="text-sm font-bold text-gray-800 dark:text-gray-100">邮箱密码登录</h2>
-        <div className="mt-4 grid gap-3 sm:grid-cols-2">
-          <MiniField label="邮箱" value={loginForm.email} onChange={(email) => setLoginForm((form) => ({ ...form, email }))} />
-          <MiniField label="密码" type="password" value={loginForm.password} onChange={(password) => setLoginForm((form) => ({ ...form, password }))} />
-        </div>
-        <div className="mt-4 flex flex-wrap gap-2">
-          <PrimaryButton type="button" disabled={busy} onClick={() => void run(() => adminApi.login(loginForm))}>登录并进入 playground</PrimaryButton>
-          <SecondaryButton type="button" onClick={() => { window.location.href = '/admin' }}>管理员入口</SecondaryButton>
-        </div>
-        {props.auth.oidc.enabled && (
-          <div className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+    <section className="rounded-[2rem] border border-gray-200/70 bg-white/90 p-5 shadow-xl shadow-gray-900/5 dark:border-white/[0.08] dark:bg-gray-900/80 dark:shadow-black/20">
+      <div>
+        <div className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-500">{mode === 'login' ? 'Sign in' : 'Invite sign up'}</div>
+        <h2 className="mt-2 text-2xl font-black tracking-tight text-gray-950 dark:text-white">
+          {mode === 'login' ? '欢迎回来' : '使用邀请创建账号'}
+        </h2>
+        <p className="mt-2 text-sm leading-relaxed text-gray-500 dark:text-gray-400">
+          {mode === 'login'
+            ? '输入邮箱和密码进入 playground。'
+            : '收到邀请码的新成员可以在这里完成注册。'}
+        </p>
+      </div>
+
+      {mode === 'login' ? (
+        <form className="mt-5 space-y-4" onSubmit={(event) => {
+          event.preventDefault()
+          void run(() => adminApi.login(loginForm))
+        }}>
+          <MiniField
+            id="managed-login-email"
+            name="email"
+            label="邮箱"
+            type="email"
+            autoComplete="username"
+            required
+            value={loginForm.email}
+            onChange={(email) => setLoginForm((form) => ({ ...form, email }))}
+          />
+          <MiniField
+            id="managed-login-password"
+            name="password"
+            label="密码"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={loginForm.password}
+            onChange={(password) => setLoginForm((form) => ({ ...form, password }))}
+          />
+          {error && <div className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">{error}</div>}
+          <PrimaryButton type="submit" disabled={busy} className="w-full justify-center py-2.5">
+            登录并进入 playground
+          </PrimaryButton>
+        </form>
+      ) : (
+        <form className="mt-5 space-y-4" onSubmit={(event) => {
+          event.preventDefault()
+          void run(() => adminApi.register(registerForm))
+        }}>
+          <div className="grid gap-3 sm:grid-cols-2">
             <MiniField
-              label="OIDC 注册邀请码（可空）"
+              id="managed-register-email"
+              name="email"
+              label="邮箱"
+              type="email"
+              autoComplete="email"
+              required
+              value={registerForm.email}
+              onChange={(email) => setRegisterForm((form) => ({ ...form, email }))}
+            />
+            <MiniField
+              id="managed-register-name"
+              name="name"
+              label="显示名"
+              autoComplete="name"
+              value={registerForm.name}
+              onChange={(name) => setRegisterForm((form) => ({ ...form, name }))}
+            />
+          </div>
+          <MiniField
+            id="managed-register-password"
+            name="new-password"
+            label="密码"
+            type="password"
+            autoComplete="new-password"
+            required
+            value={registerForm.password}
+            onChange={(password) => setRegisterForm((form) => ({ ...form, password }))}
+          />
+          <MiniField
+            id="managed-register-invite"
+            name="invite-code"
+            label="邀请码"
+            autoComplete="one-time-code"
+            required
+            value={registerForm.inviteCode}
+            onChange={(inviteCode) => setRegisterForm((form) => ({ ...form, inviteCode }))}
+          />
+          {error && <div className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">{error}</div>}
+          <PrimaryButton type="submit" disabled={busy} className="w-full justify-center py-2.5">
+            注册并进入 playground
+          </PrimaryButton>
+        </form>
+      )}
+
+      <div className="mt-5 space-y-4">
+        {props.auth.oidc.enabled && (
+          <div className="border-t border-gray-200/70 pt-4 dark:border-white/[0.08]">
+            <div className="mb-3 flex items-center gap-3">
+              <div className="h-px flex-1 bg-gray-200/70 dark:bg-white/[0.08]" />
+              <span className="text-xs font-medium text-gray-400 dark:text-gray-500">或使用组织登录</span>
+              <div className="h-px flex-1 bg-gray-200/70 dark:bg-white/[0.08]" />
+            </div>
+            <MiniField
+              id="managed-oidc-invite"
+              name="oidc-invite"
+              label="单点登录邀请码（可选）"
               value={oidcInviteCode}
-              placeholder="关闭自动注册时请填写邀请码"
+              placeholder="需要邀请注册时填写"
+              autoComplete="one-time-code"
               onChange={setOidcInviteCode}
             />
-            <div className="flex items-end">
-              <SecondaryButton type="button" onClick={() => { window.location.href = buildOidcStartUrl(oidcInviteCode) }}>
-                使用 OIDC 登录 / 注册
-              </SecondaryButton>
-            </div>
+            <SecondaryButton type="button" className="mt-3 w-full justify-center" onClick={() => { window.location.href = buildOidcStartUrl(oidcInviteCode) }}>
+              使用组织登录
+            </SecondaryButton>
           </div>
         )}
-      </section>
-      <section className="rounded-3xl border border-gray-200/70 bg-white/80 p-5 shadow-sm dark:border-white/[0.08] dark:bg-white/[0.04]">
-        <h2 className="text-sm font-bold text-gray-800 dark:text-gray-100">使用邀请注册</h2>
-        <p className="mt-1 text-xs leading-relaxed text-gray-500 dark:text-gray-400">如果你收到了邀请，填写信息后即可创建账号并进入 playground。</p>
-        <div className="mt-4 grid gap-3 sm:grid-cols-2">
-          <MiniField label="邮箱" value={registerForm.email} onChange={(email) => setRegisterForm((form) => ({ ...form, email }))} />
-          <MiniField label="显示名" value={registerForm.name} onChange={(name) => setRegisterForm((form) => ({ ...form, name }))} />
-          <MiniField label="密码" type="password" value={registerForm.password} onChange={(password) => setRegisterForm((form) => ({ ...form, password }))} />
-          <MiniField label="邀请码" value={registerForm.inviteCode} onChange={(inviteCode) => setRegisterForm((form) => ({ ...form, inviteCode }))} />
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-gray-200/70 pt-4 text-sm dark:border-white/[0.08]">
+          <button
+            type="button"
+            className="font-medium text-blue-600 transition hover:text-blue-700 dark:text-blue-300 dark:hover:text-blue-200"
+            onClick={() => {
+              setError(null)
+              setMode((current) => current === 'login' ? 'register' : 'login')
+            }}
+          >
+            {mode === 'login' ? '有邀请码？创建账号' : '已有账号？返回登录'}
+          </button>
+          <a className="text-xs font-medium text-gray-400 transition hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300" href="/admin">
+            管理员入口
+          </a>
         </div>
-        <PrimaryButton type="button" disabled={busy} onClick={() => void run(() => adminApi.register(registerForm))} className="mt-4">注册并进入 playground</PrimaryButton>
-      </section>
-      {error && <div className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">{error}</div>}
-    </div>
+      </div>
+    </section>
   )
 }
 

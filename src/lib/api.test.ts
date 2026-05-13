@@ -2,6 +2,45 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS } from '../types'
 import { DEFAULT_SETTINGS } from './apiProfiles'
 import { callImageApi } from './api'
+import { MANAGED_GATEWAY_PLACEHOLDER_KEY, MANAGED_GATEWAY_PROFILE_ID } from './managedGatewayProfile'
+
+function createTimeoutTestSettings(apiMode: 'images' | 'responses', managed: boolean) {
+  const profile = {
+    ...DEFAULT_SETTINGS.profiles[0],
+    id: managed ? MANAGED_GATEWAY_PROFILE_ID : 'direct-openai-timeout-test',
+    name: managed ? '托管网关' : 'Direct OpenAI-compatible',
+    provider: 'openai' as const,
+    baseUrl: managed ? '/api/gateway/v1' : 'https://api.example.com/v1',
+    apiKey: managed ? MANAGED_GATEWAY_PLACEHOLDER_KEY : 'test-key',
+    model: 'model',
+    timeout: 60,
+    apiMode,
+    apiProxy: false,
+  }
+
+  return {
+    ...DEFAULT_SETTINGS,
+    baseUrl: profile.baseUrl,
+    apiKey: profile.apiKey,
+    model: profile.model,
+    timeout: profile.timeout,
+    apiMode: profile.apiMode,
+    apiProxy: profile.apiProxy,
+    profiles: [profile],
+    activeProfileId: profile.id,
+  }
+}
+
+function abortingFetchPromise(init: RequestInit | undefined): Promise<Response> {
+  const signal = init?.signal as AbortSignal | undefined
+  return new Promise((_resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+  })
+}
 
 describe('callImageApi', () => {
   afterEach(() => {
@@ -201,6 +240,109 @@ describe('callImageApi', () => {
       'http://api.example.com/v1/images/generations',
       expect.objectContaining({ method: 'POST' }),
     )
+  })
+
+  it('does not abort managed gateway Images API requests at the frontend profile timeout', async () => {
+    vi.useFakeTimers()
+    let capturedSignal: AbortSignal | undefined
+    let resolveFetch: (response: Response) => void = () => {}
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined
+      return new Promise<Response>((resolve) => {
+        resolveFetch = resolve
+      })
+    })
+
+    const promise = callImageApi({
+      settings: createTimeoutTestSettings('images', true),
+      prompt: 'prompt',
+      params: { ...DEFAULT_PARAMS },
+      inputImageDataUrls: [],
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(61_000)
+    expect(capturedSignal?.aborted).toBe(false)
+
+    resolveFetch(new Response(JSON.stringify({
+      data: [{ b64_json: 'aW1hZ2U=' }],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+
+    await expect(promise).resolves.toMatchObject({
+      images: ['data:image/png;base64,aW1hZ2U='],
+    })
+  })
+
+  it('still aborts direct Images API requests at the frontend profile timeout', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => abortingFetchPromise(init))
+
+    const promise = callImageApi({
+      settings: createTimeoutTestSettings('images', false),
+      prompt: 'prompt',
+      params: { ...DEFAULT_PARAMS },
+      inputImageDataUrls: [],
+    })
+    const assertion = expect(promise).rejects.toMatchObject({ name: 'AbortError' })
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    await assertion
+  })
+
+  it('does not abort managed gateway Responses API requests at the frontend profile timeout', async () => {
+    vi.useFakeTimers()
+    let capturedSignal: AbortSignal | undefined
+    let resolveFetch: (response: Response) => void = () => {}
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined
+      return new Promise<Response>((resolve) => {
+        resolveFetch = resolve
+      })
+    })
+
+    const promise = callImageApi({
+      settings: createTimeoutTestSettings('responses', true),
+      prompt: 'prompt',
+      params: { ...DEFAULT_PARAMS },
+      inputImageDataUrls: [],
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(61_000)
+    expect(capturedSignal?.aborted).toBe(false)
+
+    resolveFetch(new Response(JSON.stringify({
+      output: [{
+        type: 'image_generation_call',
+        result: 'aW1hZ2U=',
+      }],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+
+    await expect(promise).resolves.toMatchObject({
+      images: ['data:image/png;base64,aW1hZ2U='],
+    })
+  })
+
+  it('still aborts direct Responses API requests at the frontend profile timeout', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => abortingFetchPromise(init))
+
+    const promise = callImageApi({
+      settings: createTimeoutTestSettings('responses', false),
+      prompt: 'prompt',
+      params: { ...DEFAULT_PARAMS },
+      inputImageDataUrls: [],
+    })
+    const assertion = expect(promise).rejects.toMatchObject({ name: 'AbortError' })
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    await assertion
   })
 
   it('polls custom async tasks immediately and keeps polling after transient network errors', async () => {

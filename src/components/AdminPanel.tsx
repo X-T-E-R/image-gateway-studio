@@ -10,6 +10,8 @@ type AdminPanelProps = {
   surface?: 'admin' | 'user'
 }
 
+type AdminSection = 'overview' | 'providers' | 'queue' | 'users' | 'invites' | 'oidc' | 'stats'
+
 type ProviderDraft = {
   name: string
   baseUrl: string
@@ -33,17 +35,27 @@ function Field(props: {
   type?: string
   placeholder?: string
   className?: string
+  helper?: string
+  id?: string
+  name?: string
+  autoComplete?: string
+  required?: boolean
 }) {
   return (
     <label className={`block ${props.className ?? ''}`}>
       <span className="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">{props.label}</span>
       <input
+        id={props.id}
+        name={props.name}
         type={props.type ?? 'text'}
         value={props.value}
         placeholder={props.placeholder}
+        autoComplete={props.autoComplete}
+        required={props.required}
         onChange={(event) => props.onChange(event.target.value)}
         className="w-full rounded-xl border border-gray-200/70 bg-white/70 px-3 py-2 text-sm text-gray-800 outline-none transition focus:border-blue-300 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-100 dark:focus:border-blue-500/60"
       />
+      {props.helper && <span className="mt-1 block text-xs leading-relaxed text-gray-400 dark:text-gray-500">{props.helper}</span>}
     </label>
   )
 }
@@ -62,6 +74,14 @@ function Card(props: { title: string, description?: string, children: React.Reac
       </div>
       {props.children}
     </section>
+  )
+}
+
+function StandaloneAdminState(props: { children: React.ReactNode }) {
+  return (
+    <div className="safe-area-x mx-auto flex min-h-screen max-w-2xl items-center px-4 py-8">
+      <div className="w-full">{props.children}</div>
+    </div>
   )
 }
 
@@ -126,6 +146,20 @@ function buildOidcStartUrl(inviteCode: string) {
   return adminApiUrl(`/api/auth/oidc/start${query ? `?${query}` : ''}`)
 }
 
+const adminSections: Array<{ id: AdminSection, label: string, description: string }> = [
+  { id: 'overview', label: 'Overview', description: '会话状态与服务启用' },
+  { id: 'providers', label: 'Providers & Keys', description: '生成服务与密钥容量' },
+  { id: 'queue', label: 'Queue & Capacity', description: '全局并发与队列状态' },
+  { id: 'users', label: 'Users & Quotas', description: '成员状态与额度' },
+  { id: 'invites', label: 'Invites', description: '邀请分发与使用状态' },
+  { id: 'oidc', label: 'OIDC/Auth', description: '单点登录与注册策略' },
+  { id: 'stats', label: 'Stats', description: '请求、额度与分发统计' },
+]
+
+function sectionTitle(section: AdminSection) {
+  return adminSections.find((item) => item.id === section) ?? adminSections[0]
+}
+
 export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
   const settings = useStore((state) => state.settings)
   const setSettings = useStore((state) => state.setSettings)
@@ -162,6 +196,7 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
   const [oidcSecret, setOidcSecret] = useState('')
   const [clearOidcSecret, setClearOidcSecret] = useState(false)
   const [queueForm, setQueueForm] = useState({ concurrency: '0', maxAttempts: '3' })
+  const [activeSection, setActiveSection] = useState<AdminSection>('overview')
 
   const loadAdminData = useCallback(async () => {
     const [providerData, userData, inviteData, oidcData, statsData, queueData] = await Promise.all([
@@ -254,103 +289,169 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
   }
 
   if ((loadState === 'idle' || loadState === 'loading') && !auth) {
-    return <div className="rounded-2xl bg-gray-50 p-4 text-sm text-gray-500 dark:bg-white/[0.04] dark:text-gray-400">正在连接托管后端...</div>
+    return (
+      <StandaloneAdminState>
+        <div className="rounded-2xl bg-gray-50 p-4 text-sm text-gray-500 dark:bg-white/[0.04] dark:text-gray-400">正在连接托管后端...</div>
+      </StandaloneAdminState>
+    )
   }
 
   if (loadState === 'error' && !auth) {
     return (
-      <Card title="托管后端不可用" description="托管网关需要运行 Node + SQLite 后端；静态部署仍可继续使用浏览器本地 API 配置。">
-        <div className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">{error}</div>
-        <SecondaryButton type="button" onClick={() => void refresh()} className="mt-3">重试连接</SecondaryButton>
-      </Card>
+      <StandaloneAdminState>
+        <Card title="托管后端不可用" description="托管网关需要运行 Node + SQLite 后端；静态部署仍可继续使用浏览器本地 API 配置。">
+          <div className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">{error}</div>
+          <SecondaryButton type="button" onClick={() => void refresh()} className="mt-3">重试连接</SecondaryButton>
+        </Card>
+      </StandaloneAdminState>
     )
   }
 
   if (auth?.bootstrapRequired) {
     return (
-      <Card title="初始化管理员账号" description="首次运行时创建部署管理员，用于完成服务连接、邀请和额度配置。">
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Field label="管理员邮箱" value={bootstrapForm.email} onChange={(email) => setBootstrapForm((form) => ({ ...form, email }))} />
-          <Field label="显示名" value={bootstrapForm.name} onChange={(name) => setBootstrapForm((form) => ({ ...form, name }))} />
-          <Field label="密码（至少 8 位）" type="password" value={bootstrapForm.password} onChange={(password) => setBootstrapForm((form) => ({ ...form, password }))} />
-        </div>
-        <PrimaryButton
-          type="button"
-          disabled={busy}
-          onClick={() => void afterAuth(() => adminApi.bootstrap(bootstrapForm))}
-          className="mt-4"
-        >
-          创建管理员账号
-        </PrimaryButton>
-        {error && <div className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">{error}</div>}
-      </Card>
+      <StandaloneAdminState>
+        <Card title="初始化管理员账号" description="首次运行时创建部署管理员，用于完成服务连接、邀请和额度配置。">
+          <form onSubmit={(event) => {
+            event.preventDefault()
+            void afterAuth(() => adminApi.bootstrap(bootstrapForm))
+          }}>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Field
+                id="admin-bootstrap-email"
+                name="email"
+                label="管理员邮箱"
+                type="email"
+                autoComplete="username"
+                required
+                value={bootstrapForm.email}
+                onChange={(email) => setBootstrapForm((form) => ({ ...form, email }))}
+              />
+              <Field
+                id="admin-bootstrap-name"
+                name="name"
+                label="显示名"
+                autoComplete="name"
+                value={bootstrapForm.name}
+                onChange={(name) => setBootstrapForm((form) => ({ ...form, name }))}
+              />
+              <Field
+                id="admin-bootstrap-password"
+                name="new-password"
+                label="密码（至少 8 位）"
+                type="password"
+                autoComplete="new-password"
+                required
+                value={bootstrapForm.password}
+                onChange={(password) => setBootstrapForm((form) => ({ ...form, password }))}
+              />
+            </div>
+            <PrimaryButton type="submit" disabled={busy} className="mt-4">
+              创建管理员账号
+            </PrimaryButton>
+          </form>
+          {error && <div className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">{error}</div>}
+        </Card>
+      </StandaloneAdminState>
     )
   }
 
   if (!auth?.user) {
     return (
-      <div className="space-y-4">
-        <Card title={surface === 'admin' ? '管理员登录' : '登录'} description={surface === 'admin' ? '登录后进入管理员控制台。' : '登录后即可进入 playground。'}>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="邮箱" value={loginForm.email} onChange={(email) => setLoginForm((form) => ({ ...form, email }))} />
-            <Field label="密码" type="password" value={loginForm.password} onChange={(password) => setLoginForm((form) => ({ ...form, password }))} />
-          </div>
-          <div className="mt-4 flex flex-wrap gap-2">
-            <PrimaryButton type="button" disabled={busy} onClick={() => void afterAuth(() => adminApi.login(loginForm))}>登录</PrimaryButton>
-          </div>
-          {auth?.oidc.enabled && (
-            <div className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
-              <Field
-                label="OIDC 注册邀请码（可空）"
-                value={oidcInviteCode}
-                placeholder="关闭自动注册时请填写邀请码"
-                onChange={setOidcInviteCode}
-              />
-              <div className="flex items-end">
-                <SecondaryButton type="button" onClick={() => { window.location.href = buildOidcStartUrl(oidcInviteCode) }}>
-                  使用 OIDC 登录 / 注册
-                </SecondaryButton>
+      <StandaloneAdminState>
+        <div className="space-y-4">
+          <Card title={surface === 'admin' ? '管理员登录' : '登录'} description={surface === 'admin' ? '登录后进入管理员控制台。' : '登录后即可进入 playground。'}>
+            <form onSubmit={(event) => {
+              event.preventDefault()
+              void afterAuth(() => adminApi.login(loginForm))
+            }}>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field
+                  id="admin-login-email"
+                  name="email"
+                  label="邮箱"
+                  type="email"
+                  autoComplete="username"
+                  required
+                  value={loginForm.email}
+                  onChange={(email) => setLoginForm((form) => ({ ...form, email }))}
+                />
+                <Field
+                  id="admin-login-password"
+                  name="password"
+                  label="密码"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={loginForm.password}
+                  onChange={(password) => setLoginForm((form) => ({ ...form, password }))}
+                />
               </div>
-            </div>
-          )}
-        </Card>
-        {surface !== 'admin' && (
-          <Card title="邀请码注册" description="普通用户可以用管理员分发的邀请码注册。">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="邮箱" value={registerForm.email} onChange={(email) => setRegisterForm((form) => ({ ...form, email }))} />
-              <Field label="显示名" value={registerForm.name} onChange={(name) => setRegisterForm((form) => ({ ...form, name }))} />
-              <Field label="密码" type="password" value={registerForm.password} onChange={(password) => setRegisterForm((form) => ({ ...form, password }))} />
-              <Field label="邀请码" value={registerForm.inviteCode} onChange={(inviteCode) => setRegisterForm((form) => ({ ...form, inviteCode }))} />
-            </div>
-            <PrimaryButton type="button" disabled={busy} onClick={() => void afterAuth(() => adminApi.register(registerForm))} className="mt-4">注册并登录</PrimaryButton>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <PrimaryButton type="submit" disabled={busy}>登录</PrimaryButton>
+              </div>
+            </form>
+            {auth?.oidc.enabled && (
+              <div className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+                <Field
+                  id="admin-oidc-invite"
+                  name="oidc-invite"
+                  label="OIDC 注册邀请码（可空）"
+                  value={oidcInviteCode}
+                  placeholder="关闭自动注册时请填写邀请码"
+                  autoComplete="one-time-code"
+                  onChange={setOidcInviteCode}
+                />
+                <div className="flex items-end">
+                  <SecondaryButton type="button" onClick={() => { window.location.href = buildOidcStartUrl(oidcInviteCode) }}>
+                    使用 OIDC 登录 / 注册
+                  </SecondaryButton>
+                </div>
+              </div>
+            )}
           </Card>
-        )}
-        {error && <div className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">{error}</div>}
-      </div>
+          {surface !== 'admin' && (
+            <Card title="邀请码注册" description="普通用户可以用管理员分发的邀请码注册。">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="邮箱" value={registerForm.email} onChange={(email) => setRegisterForm((form) => ({ ...form, email }))} />
+                <Field label="显示名" value={registerForm.name} onChange={(name) => setRegisterForm((form) => ({ ...form, name }))} />
+                <Field label="密码" type="password" value={registerForm.password} onChange={(password) => setRegisterForm((form) => ({ ...form, password }))} />
+                <Field label="邀请码" value={registerForm.inviteCode} onChange={(inviteCode) => setRegisterForm((form) => ({ ...form, inviteCode }))} />
+              </div>
+              <PrimaryButton type="button" disabled={busy} onClick={() => void afterAuth(() => adminApi.register(registerForm))} className="mt-4">注册并登录</PrimaryButton>
+            </Card>
+          )}
+          {error && <div className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">{error}</div>}
+        </div>
+      </StandaloneAdminState>
     )
   }
 
   const isAdmin = auth.user.role === 'admin'
   if (surface === 'admin' && !isAdmin) {
     return (
-      <Card title="没有管理员权限" description="这个页面用于管理员配置生成服务、邀请、登录方式、用户额度和统计。">
-        <div className="space-y-3 text-sm text-gray-600 dark:text-gray-300">
-          <p>当前登录账号：{auth.user.email}</p>
-          <p>请回到首页继续生成图片。</p>
-          <div className="flex flex-wrap gap-2">
-            <SecondaryButton type="button" onClick={() => { window.location.href = '/' }}>返回首页</SecondaryButton>
-            <SecondaryButton type="button" disabled={busy} onClick={() => void afterAuth(() => adminApi.logout())}>退出登录</SecondaryButton>
+      <StandaloneAdminState>
+        <Card title="没有管理员权限" description="这个页面用于管理员配置生成服务、邀请、登录方式、用户额度和统计。">
+          <div className="space-y-3 text-sm text-gray-600 dark:text-gray-300">
+            <p>当前登录账号：{auth.user.email}</p>
+            <p>请回到首页继续生成图片。</p>
+            <div className="flex flex-wrap gap-2">
+              <SecondaryButton type="button" onClick={() => { window.location.href = '/' }}>返回首页</SecondaryButton>
+              <SecondaryButton type="button" disabled={busy} onClick={() => void afterAuth(() => adminApi.logout())}>退出登录</SecondaryButton>
+            </div>
           </div>
-        </div>
-      </Card>
+        </Card>
+      </StandaloneAdminState>
     )
   }
   const ordinaryUsers = users.filter((user) => user.role === 'user')
   const ownerUser = users.find((user) => user.role === 'admin')
+  const activeSectionInfo = sectionTitle(activeSection)
+  const enabledProviders = providers.filter((provider) => provider.enabled).length
+  const enabledKeys = providers.reduce((count, provider) => count + provider.keys.filter((key) => key.enabled).length, 0)
 
-  return (
+  const adminContent = (
     <div className="space-y-4">
-      <Card
+      {(!isAdmin || activeSection === 'overview') && <Card
         title={isAdmin ? '生成服务配置' : '我的会话'}
         description={isAdmin
           ? `已登录管理员：${auth.user.email}。在这里配置 Provider、API Key、邀请、OIDC、用户额度和统计。`
@@ -365,7 +466,7 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
             {isAdmin ? '刷新配置数据' : '刷新会话状态'}
           </SecondaryButton>
         </div>
-      </Card>
+      </Card>}
 
       {!isAdmin && (
         <Card title="我的额度" description="如果额度不足，请联系管理员调整。">
@@ -375,14 +476,21 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
 
       {isAdmin && (
         <>
-          <Card title="共享 Provider 与 API Key 池" description="管理员在这里维护生成服务连接。Provider 按优先级升序选择；同一 Provider 下多个 Key 自动轮询。">
+          {activeSection === 'providers' && <Card title="共享 Provider 与 API Key 池" description="管理员在这里维护生成服务连接。优先级数字越小越先使用；同一 Provider 下多个 Key 会按可用容量轮询。">
             <div className="grid gap-3 md:grid-cols-7">
               <Field label="名称" value={providerForm.name} onChange={(name) => setProviderForm((form) => ({ ...form, name }))} />
-              <Field label="Base URL" value={providerForm.baseUrl} onChange={(baseUrl) => setProviderForm((form) => ({ ...form, baseUrl }))} className="md:col-span-2" />
+              <Field
+                label="接口基础地址"
+                value={providerForm.baseUrl}
+                placeholder="https://api.openai.com/v1"
+                helper="填写兼容 OpenAI 的服务根地址，例如 https://api.openai.com/v1。"
+                onChange={(baseUrl) => setProviderForm((form) => ({ ...form, baseUrl }))}
+                className="md:col-span-2"
+              />
               <Field label="模型" value={providerForm.model} onChange={(model) => setProviderForm((form) => ({ ...form, model }))} />
-              <Field label="优先级" type="number" value={providerForm.priority} onChange={(priority) => setProviderForm((form) => ({ ...form, priority }))} />
-              <Field label="超时秒" type="number" value={providerForm.timeout} onChange={(timeout) => setProviderForm((form) => ({ ...form, timeout }))} />
-              <Field label="Provider 并发上限" type="number" placeholder="空=按 Key 汇总" value={providerForm.maxConcurrentRequests} onChange={(maxConcurrentRequests) => setProviderForm((form) => ({ ...form, maxConcurrentRequests }))} />
+              <Field label="优先级" type="number" helper="数字越小越先分配；同级按可用容量轮询。" value={providerForm.priority} onChange={(priority) => setProviderForm((form) => ({ ...form, priority }))} />
+              <Field label="上游超时（秒）" type="number" helper="后端等待上游生成服务响应的最长秒数。" value={providerForm.timeout} onChange={(timeout) => setProviderForm((form) => ({ ...form, timeout }))} />
+              <Field label="Provider 并发上限" type="number" placeholder="空=按 Key 汇总" helper="限制这个 Provider 同时运行的请求数；留空时按 Key 容量汇总。" value={providerForm.maxConcurrentRequests} onChange={(maxConcurrentRequests) => setProviderForm((form) => ({ ...form, maxConcurrentRequests }))} />
             </div>
             <div className="mt-3 flex items-center gap-3">
               <select
@@ -424,7 +532,7 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <div className="text-sm font-semibold text-gray-800 dark:text-gray-100">{provider.name}</div>
-                        <div className="text-xs text-gray-500 dark:text-gray-400">{provider.baseUrl} · {provider.model} · priority {provider.priority}</div>
+                        <div className="text-xs text-gray-500 dark:text-gray-400">{provider.baseUrl} · {provider.model} · 优先级 {provider.priority}</div>
                       </div>
                       <div className="flex gap-2">
                         <SecondaryButton
@@ -459,9 +567,11 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                         }))}
                       />
                       <Field
-                        label="Base URL"
+                        label="接口基础地址"
                         value={providerDraft.baseUrl}
                         className="md:col-span-2"
+                        placeholder="https://api.openai.com/v1"
+                        helper="填写兼容 OpenAI 的服务根地址，例如 https://api.openai.com/v1。"
                         onChange={(baseUrl) => setProviderDrafts((drafts) => ({
                           ...drafts,
                           [provider.id]: { ...(drafts[provider.id] ?? providerToDraft(provider)), baseUrl },
@@ -478,6 +588,7 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                       <Field
                         label="优先级"
                         type="number"
+                        helper="数字越小越先分配；同级按可用容量轮询。"
                         value={providerDraft.priority}
                         onChange={(priority) => setProviderDrafts((drafts) => ({
                           ...drafts,
@@ -485,8 +596,9 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                         }))}
                       />
                       <Field
-                        label="超时秒"
+                        label="上游超时（秒）"
                         type="number"
+                        helper="后端等待上游生成服务响应的最长秒数。"
                         value={providerDraft.timeout}
                         onChange={(timeout) => setProviderDrafts((drafts) => ({
                           ...drafts,
@@ -497,6 +609,7 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                         label="Provider 并发上限"
                         type="number"
                         placeholder="空=按 Key 汇总"
+                        helper="限制这个 Provider 同时运行的请求数；留空时按 Key 容量汇总。"
                         value={providerDraft.maxConcurrentRequests}
                         onChange={(maxConcurrentRequests) => setProviderDrafts((drafts) => ({
                           ...drafts,
@@ -556,7 +669,7 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                     <div className="mt-4 grid gap-2 md:grid-cols-[1fr_2fr_1fr_auto]">
                       <Field label="Key 名称" value={keyDraft.name} onChange={(name) => setKeyDrafts((drafts) => ({ ...drafts, [provider.id]: { ...(drafts[provider.id] ?? keyDraft), name } }))} />
                       <Field label="API Key" type="password" value={keyDraft.secret} onChange={(secret) => setKeyDrafts((drafts) => ({ ...drafts, [provider.id]: { ...(drafts[provider.id] ?? keyDraft), secret } }))} />
-                      <Field label="Key 并发" type="number" value={keyDraft.maxConcurrentRequests} onChange={(maxConcurrentRequests) => setKeyDrafts((drafts) => ({ ...drafts, [provider.id]: { ...(drafts[provider.id] ?? keyDraft), maxConcurrentRequests } }))} />
+                      <Field label="Key 并发上限" type="number" helper="限制这个 Key 同时运行的请求数，用于避免单个 Key 过载。" value={keyDraft.maxConcurrentRequests} onChange={(maxConcurrentRequests) => setKeyDrafts((drafts) => ({ ...drafts, [provider.id]: { ...(drafts[provider.id] ?? keyDraft), maxConcurrentRequests } }))} />
                       <div className="flex items-end">
                         <PrimaryButton
                           type="button"
@@ -617,8 +730,9 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                               }))}
                             />
                             <Field
-                              label="Key 并发"
+                              label="Key 并发上限"
                               type="number"
+                              helper="限制这个 Key 同时运行的请求数。"
                               value={keyEditDraft.maxConcurrentRequests}
                               onChange={(maxConcurrentRequests) => setKeyEditDrafts((drafts) => ({
                                 ...drafts,
@@ -654,9 +768,9 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                 )
               })}
             </div>
-          </Card>
+          </Card>}
 
-          <Card title="队列与并发" description="concurrency=0 表示按启用 provider/key 容量自动推导；正数会作为全局运行中请求上限。">
+          {activeSection === 'queue' && <Card title="队列与并发" description="全局并发为 0 时按启用 Provider/Key 容量自动推导；正数会限制同时运行的生成请求。">
             {queue ? (
               <div className="space-y-4">
                 <div className="grid gap-3 sm:grid-cols-5">
@@ -697,9 +811,9 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
             ) : (
               <div className="text-sm text-gray-500 dark:text-gray-400">暂无队列状态。</div>
             )}
-          </Card>
+          </Card>}
 
-          <Card title="用户与额度" description="这里仅调整普通用户状态和额度；quotaLimit 留空代表不限量。">
+          {activeSection === 'users' && <Card title="用户与额度" description="这里仅调整普通用户状态和额度；quotaLimit 留空代表不限量。">
             <div className="space-y-2">
               {ownerUser && (
                 <div className="rounded-xl border border-blue-100 bg-blue-50/70 p-3 text-sm text-blue-700 dark:border-blue-500/20 dark:bg-blue-500/10 dark:text-blue-200">
@@ -729,9 +843,9 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                 </div>
               ))}
             </div>
-          </Card>
+          </Card>}
 
-          <Card title="邀请码分发" description="邀请码只在创建时显示完整值；后续只保存哈希和预览。">
+          {activeSection === 'invites' && <Card title="邀请码分发" description="邀请码只在创建时显示完整值；后续只保存哈希和预览。">
             <div className="grid gap-3 md:grid-cols-4">
               <Field label="备注" value={inviteForm.note} onChange={(note) => setInviteForm((form) => ({ ...form, note }))} />
               <Field label="最大使用次数" type="number" value={inviteForm.maxUses} onChange={(maxUses) => setInviteForm((form) => ({ ...form, maxUses }))} />
@@ -765,9 +879,9 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                 </div>
               ))}
             </div>
-          </Card>
+          </Card>}
 
-          <Card title="OIDC 配置" description="支持标准 Authorization Code + PKCE；可设置自动注册或邀请码注册。">
+          {activeSection === 'oidc' && <Card title="OIDC 配置" description="支持标准 Authorization Code + PKCE；可设置自动注册或邀请码注册。">
             <div className="grid gap-3 md:grid-cols-2">
               <Field label="Issuer" value={oidc?.issuer ?? ''} onChange={(issuer) => setOidc((prev) => ({ ...(prev ?? defaultOidc()), issuer }))} />
               <Field label="Client ID" value={oidc?.clientId ?? ''} onChange={(clientId) => setOidc((prev) => ({ ...(prev ?? defaultOidc()), clientId }))} />
@@ -805,9 +919,9 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                 await loadAdminData()
               }, 'OIDC 配置已保存')}>保存 OIDC</PrimaryButton>
             </div>
-          </Card>
+          </Card>}
 
-          <Card title="统计与分发" description="查看请求量、成功率、额度消耗、Provider/Key/User 分布。">
+          {activeSection === 'stats' && <Card title="统计与分发" description="查看请求量、成功率、额度消耗、Provider/Key/User 分布。">
             {stats ? (
               <div className="space-y-4">
                 <div className="grid gap-3 sm:grid-cols-4">
@@ -823,13 +937,83 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
             ) : (
               <div className="text-sm text-gray-500 dark:text-gray-400">暂无统计数据。</div>
             )}
-          </Card>
+          </Card>}
         </>
       )}
 
       {error && <div className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-500/10 dark:text-red-300">{error}</div>}
     </div>
   )
+
+  if (surface === 'admin' && isAdmin) {
+    return (
+      <div className="flex min-h-screen flex-col bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100 lg:flex-row">
+        <aside className="safe-area-x border-b border-gray-200/70 bg-white/85 px-4 py-4 shadow-sm backdrop-blur dark:border-white/[0.08] dark:bg-gray-950/85 lg:sticky lg:top-0 lg:flex lg:h-screen lg:w-80 lg:flex-col lg:border-b-0 lg:border-r lg:px-5">
+          <div className="flex items-start justify-between gap-4 lg:block">
+            <div>
+              <div className="text-xs font-semibold uppercase tracking-[0.22em] text-blue-500">Managed Gateway</div>
+              <h1 className="mt-2 text-xl font-black tracking-tight text-gray-950 dark:text-white">管理员控制台</h1>
+              <p className="mt-2 text-xs leading-relaxed text-gray-500 dark:text-gray-400">
+                {auth.user.email} · {enabledProviders} 个启用 Provider · {enabledKeys} 个启用 Key
+              </p>
+            </div>
+            <span className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300">
+              Admin
+            </span>
+          </div>
+
+          <nav className="mt-5 flex gap-2 overflow-x-auto pb-1 lg:block lg:space-y-1 lg:overflow-visible lg:pb-0" aria-label="管理员控制台导航">
+            {adminSections.map((section) => {
+              const active = activeSection === section.id
+              return (
+                <button
+                  key={section.id}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => setActiveSection(section.id)}
+                  className={`min-w-max rounded-2xl px-3 py-2 text-left text-sm transition lg:w-full lg:min-w-0 ${
+                    active
+                      ? 'bg-blue-500 text-white shadow-sm shadow-blue-500/20'
+                      : 'text-gray-600 hover:bg-gray-100 hover:text-gray-950 dark:text-gray-300 dark:hover:bg-white/[0.06] dark:hover:text-white'
+                  }`}
+                >
+                  <span className="block font-bold">{section.label}</span>
+                  <span className={`hidden text-xs leading-relaxed lg:block ${active ? 'text-blue-50/85' : 'text-gray-400 dark:text-gray-500'}`}>
+                    {section.description}
+                  </span>
+                </button>
+              )
+            })}
+          </nav>
+
+          <div className="mt-4 flex flex-wrap gap-2 lg:mt-auto lg:grid">
+            <SecondaryButton type="button" disabled={busy} onClick={() => void refresh()}>
+              刷新
+            </SecondaryButton>
+            <SecondaryButton type="button" onClick={() => { window.location.href = '/' }}>
+              返回 playground
+            </SecondaryButton>
+            <SecondaryButton type="button" disabled={busy} onClick={() => void afterAuth(() => adminApi.logout())}>
+              退出登录
+            </SecondaryButton>
+          </div>
+        </aside>
+
+        <section className="safe-area-x flex-1 px-4 py-6 lg:px-8 lg:py-8">
+          <div className="mx-auto max-w-6xl">
+            <header className="mb-5">
+              <div className="text-xs font-semibold uppercase tracking-[0.2em] text-gray-400 dark:text-gray-500">{activeSectionInfo.label}</div>
+              <h2 className="mt-1 text-2xl font-black tracking-tight text-gray-950 dark:text-white">{activeSectionInfo.label}</h2>
+              <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">{activeSectionInfo.description}</p>
+            </header>
+            {adminContent}
+          </div>
+        </section>
+      </div>
+    )
+  }
+
+  return adminContent
 }
 
 function defaultOidc(): ManagedOidcConfig {

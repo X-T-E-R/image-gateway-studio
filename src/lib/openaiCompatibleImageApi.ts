@@ -17,6 +17,7 @@ import {
   normalizeBase64Image,
   pickActualParams,
 } from './imageApiShared'
+import { isManagedGatewayProfile } from './managedGatewayProfile'
 
 const PROMPT_REWRITE_GUARD_PREFIX = 'Use the following text as the complete prompt. Do not rewrite it:'
 
@@ -79,6 +80,26 @@ function normalizeImageApiPayload(value: unknown): ImageApiResponse {
 function createRequestHeaders(profile: ApiProfile): Record<string, string> {
   return {
     Authorization: `Bearer ${profile.apiKey}`,
+  }
+}
+
+function createProfileAbortController(profile: ApiProfile): {
+  controller: AbortController
+  clearProfileTimeout: () => void
+} {
+  const controller = new AbortController()
+
+  if (isManagedGatewayProfile(profile)) {
+    return {
+      controller,
+      clearProfileTimeout: () => {},
+    }
+  }
+
+  const timeoutId = setTimeout(() => controller.abort(), profile.timeout * 1000)
+  return {
+    controller,
+    clearProfileTimeout: () => clearTimeout(timeoutId),
   }
 }
 
@@ -279,8 +300,7 @@ async function callImagesApiSingle(opts: CallApiOptions, profile: ApiProfile, cu
   const requestHeaders = createRequestHeaders(profile)
   const paths = createOpenAICompatiblePaths(customProvider)
 
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), profile.timeout * 1000)
+  const { controller, clearProfileTimeout } = createProfileAbortController(profile)
 
   try {
     let response: Response
@@ -383,7 +403,7 @@ async function callImagesApiSingle(opts: CallApiOptions, profile: ApiProfile, cu
 
     return parseImagesApiResponse(await response.json() as ImageApiResponse, mime, controller.signal)
   } finally {
-    clearTimeout(timeoutId)
+    clearProfileTimeout()
   }
 }
 
@@ -723,8 +743,7 @@ async function callResponsesImageApiSingle(opts: CallApiOptions, profile: ApiPro
   const proxyConfig = readClientDevProxyConfig()
   const useApiProxy = shouldUseApiProxy(profile.apiProxy, proxyConfig)
   const requestHeaders = createRequestHeaders(profile)
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), profile.timeout * 1000)
+  const { controller, clearProfileTimeout } = createProfileAbortController(profile)
 
   try {
     if (opts.maskDataUrl) {
@@ -772,6 +791,6 @@ async function callResponsesImageApiSingle(opts: CallApiOptions, profile: ApiPro
       revisedPrompts: imageResults.map((result) => result.revisedPrompt),
     }
   } finally {
-    clearTimeout(timeoutId)
+    clearProfileTimeout()
   }
 }
