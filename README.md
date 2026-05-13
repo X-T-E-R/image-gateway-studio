@@ -101,6 +101,36 @@
 
 支持多种部署与开发方式。无论使用哪种方式，你都可以预设默认的 API 节点。
 
+### 托管模式（可选）
+
+默认部署方式仍是纯静态站点：API Key 保存在浏览器，本地历史记录写入 IndexedDB。  
+如果你想把它变成一个多人共用的小型图片门户，可以启用 **Node + SQLite 托管模式**：部署 Owner 只在 `/admin` 首次启动时创建一个管理员账号，并集中配置共享 provider / API Key 池。普通用户在根路径登录后会自动走托管网关生成图片，不需要手动填写上游 Base URL 或 API Key。
+
+**托管模式要求：**
+
+- 先执行一次前端构建，`npm run server` 会同时提供 `dist/` 和 `/api/*`。
+- 推荐直接使用项目自带的 Node 服务对外提供页面；如果前面还有 Nginx / Caddy，请把页面和 `/api/*` 反代到同一个公开域名。
+- 当前服务端**没有内建跨域 CORS 支持**，所以不要把静态页面放在一个域名、把托管 API 裸露在另一个域名后再指望直接连通。
+
+最小启动命令：
+
+```bash
+npm install
+npm run build
+npm run server
+```
+
+首次启动后：
+
+1. 打开 `/admin`。
+2. 创建唯一 Owner/Admin。
+3. 由 Owner 添加 provider 和 API Key，按需设置 provider/key 并发、全局队列上限、邀请码或 OIDC。
+4. 普通用户回到根路径登录；前端会自动创建并选择一个指向 `/api/gateway/v1` 的本地托管网关配置。
+
+托管后端可用时，未登录用户会先看到登录 / 邀请注册 / OIDC 入口，登录后才进入 playground。Settings 中不会显示普通上游 API 配置；Owner 专属的 provider/key、队列、邀请、OIDC、用户额度和统计只在 `/admin` 出现。后端不可用时，应用自动保留原来的静态模式和本地 API 配置行为。
+
+详细环境变量、OIDC、配额、轮转/队列策略、provider 类型边界、验证命令和回滚方式见 [托管模式文档](docs/managed-mode.md)。
+
 <details>
 <summary><strong>▲ 方式一：Vercel 一键部署 (推荐)</strong></summary>
 

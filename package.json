@@ -7,6 +7,8 @@
     "dev": "vite",
     "mock:api": "node scripts/mock-image-api.mjs",
     "build": "tsc -b && vite build",
+    "server": "node --no-warnings server/app.mjs",
+    "start": "node --no-warnings server/app.mjs",
     "deploy:cf": "npm run build && wrangler deploy",
     "preview": "vite preview",
     "test": "vitest run",
