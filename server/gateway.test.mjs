@@ -12,6 +12,9 @@ import {
   updateProviderKey,
 } from './db.mjs'
 import { proxyGatewayRequest } from './gateway.mjs'
+import { gatewayDebugLog } from './gatewayDiagnostics.mjs'
+
+const originalGatewayDebug = process.env.GATEWAY_DEBUG
 
 function request() {
   return {
@@ -44,7 +47,14 @@ function createGatewayFixture() {
   return { db, user }
 }
 
+function parseGatewayLogs(spy) {
+  return spy.mock.calls.map(([line]) => JSON.parse(line))
+}
+
 afterEach(() => {
+  if (originalGatewayDebug == null) delete process.env.GATEWAY_DEBUG
+  else process.env.GATEWAY_DEBUG = originalGatewayDebug
+  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
@@ -247,5 +257,152 @@ describe('managed gateway queue and concurrency', () => {
     releaseFirst()
     await expect(first).resolves.toMatchObject({ status: 200 })
     expect(db.prepare('SELECT COUNT(*) AS count FROM route_locks').get().count).toBe(0)
+  })
+
+  it('keeps gateway diagnostics disabled by default', async () => {
+    delete process.env.GATEWAY_DEBUG
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Provider',
+      baseUrl: 'https://upstream.test/v1',
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-disabled-secret' })
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })))
+
+    await expect(proxyGatewayRequest(db, request(), body(), user, 'images/generations')).resolves.toMatchObject({
+      status: 200,
+    })
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('redacts sensitive fields at the gateway diagnostics boundary', () => {
+    process.env.GATEWAY_DEBUG = '1'
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    gatewayDebugLog('gateway.test.redaction', {
+      requestId: 'gw_test',
+      authorization: 'Bearer sk-sensitive-auth',
+      cookie: 'sid=session-secret',
+      nested: {
+        apiKey: 'sk-sensitive-api-key',
+        body: 'raw-body',
+        imageData: 'iVBOR-sensitive-image',
+        safeField: 'visible',
+      },
+    })
+
+    const rawLogs = consoleError.mock.calls.map(([line]) => line).join('\n')
+    expect(rawLogs).not.toContain('sk-sensitive-auth')
+    expect(rawLogs).not.toContain('session-secret')
+    expect(rawLogs).not.toContain('sk-sensitive-api-key')
+    expect(rawLogs).not.toContain('raw-body')
+    expect(rawLogs).not.toContain('iVBOR-sensitive-image')
+
+    const [log] = parseGatewayLogs(consoleError)
+    expect(log).toMatchObject({
+      event: 'gateway.test.redaction',
+      requestId: 'gw_test',
+      authorization: '[redacted]',
+      cookie: '[redacted]',
+      nested: {
+        apiKey: '[redacted]',
+        body: '[redacted]',
+        imageData: '[redacted]',
+        safeField: 'visible',
+      },
+    })
+  })
+
+  it('logs provider timeout diagnostics without leaking key secrets', async () => {
+    process.env.GATEWAY_DEBUG = '1'
+    vi.useFakeTimers()
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Timeout Provider',
+      baseUrl: 'https://timeout-upstream.test/v1',
+      timeout: 600,
+    })
+    createProviderKey(db, provider.id, { name: 'Sensitive Key', secret: 'sk-sensitive-timeout-secret' })
+
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+    })))
+
+    const result = proxyGatewayRequest(db, request(), body(), user, 'images/generations')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetch).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(600_000)
+    await expect(result).resolves.toMatchObject({ status: 504 })
+
+    const rawLogs = consoleError.mock.calls.map(([line]) => line).join('\n')
+    expect(rawLogs).not.toContain('sk-sensitive-timeout-secret')
+    const logs = parseGatewayLogs(consoleError)
+    expect(logs).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        event: 'gateway.upstream.error',
+        abortSource: 'provider_timeout',
+      }),
+      expect.objectContaining({
+        event: 'gateway.job.failure',
+        resultClass: 'provider_timeout',
+      }),
+    ]))
+  })
+
+  it('logs caller abort diagnostics without leaking key secrets', async () => {
+    process.env.GATEWAY_DEBUG = '1'
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db, user } = createGatewayFixture()
+    updateGatewayQueueSettings(db, { concurrency: 1, maxAttempts: 3 })
+    const provider = createProvider(db, {
+      name: 'Provider',
+      baseUrl: 'https://upstream.test/v1',
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-sensitive-caller-secret' })
+
+    let releaseFirst
+    const firstGate = new Promise((resolve) => { releaseFirst = resolve })
+    const calls = []
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      calls.push(Date.now())
+      if (calls.length === 1) await firstGate
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }))
+
+    const first = proxyGatewayRequest(db, request(), body(), user, 'images/generations')
+    await waitFor(() => calls.length === 1)
+    const controller = new AbortController()
+    const second = proxyGatewayRequest(db, request(), body(), user, 'images/generations', { signal: controller.signal })
+    await waitFor(() => getGatewayQueueSnapshot(db).summary.queued === 1)
+    controller.abort({ abortSource: 'caller_aborted' })
+
+    await expect(second).rejects.toMatchObject({ status: 499, jobStatus: 'cancelled' })
+    releaseFirst()
+    await expect(first).resolves.toMatchObject({ status: 200 })
+
+    const rawLogs = consoleError.mock.calls.map(([line]) => line).join('\n')
+    expect(rawLogs).not.toContain('sk-sensitive-caller-secret')
+    const logs = parseGatewayLogs(consoleError)
+    expect(logs).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        event: 'gateway.route.cancelled',
+        abortSource: 'caller_aborted',
+      }),
+      expect.objectContaining({
+        event: 'gateway.job.finish',
+        resultClass: 'caller_aborted',
+      }),
+    ]))
   })
 })

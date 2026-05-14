@@ -35,6 +35,7 @@ import {
 } from './db.mjs'
 import { completeOidcCallback, createOidcAuthorizationUrl, getOidcConfig, updateOidcConfig } from './oidc.mjs'
 import { proxyGatewayRequest } from './gateway.mjs'
+import { createGatewayRequestId, gatewayDebugLog, gatewayElapsedMs } from './gatewayDiagnostics.mjs'
 import { assertSingleOwnerAdmin } from './permissions.mjs'
 import { nowIso } from './core.mjs'
 
@@ -350,12 +351,43 @@ async function handleGateway(req, res, url) {
   if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed')
   const user = requireUser(req)
   const gatewayPath = url.pathname.replace(/^\/api\/gateway\/v1\/?/, '')
-  const body = await readBody(req)
+  const requestId = createGatewayRequestId()
+  const startedAt = Date.now()
   const controller = new AbortController()
-  res.on('close', () => {
-    if (!res.writableEnded) controller.abort()
+  res.setHeader('x-gateway-request-id', requestId)
+  gatewayDebugLog('gateway.request.start', {
+    requestId,
+    userId: user.id,
+    gatewayPath,
+    requestMode: gatewayPath.split('/')[0],
+    method: req.method,
   })
-  const upstream = await proxyGatewayRequest(db, req, body, user, gatewayPath, { signal: controller.signal })
+  res.on('close', () => {
+    gatewayDebugLog('gateway.response.close', {
+      requestId,
+      userId: user.id,
+      gatewayPath,
+      elapsedMs: gatewayElapsedMs(startedAt),
+      writableEnded: res.writableEnded,
+    })
+    if (!res.writableEnded) {
+      controller.abort({ abortSource: 'caller_aborted' })
+      gatewayDebugLog('gateway.caller.abort', {
+        requestId,
+        userId: user.id,
+        gatewayPath,
+        elapsedMs: gatewayElapsedMs(startedAt),
+        abortSource: 'caller_aborted',
+      })
+    }
+  })
+  const body = await readBody(req)
+  const upstream = await proxyGatewayRequest(db, req, body, user, gatewayPath, {
+    signal: controller.signal,
+    requestId,
+    requestStartedAt: startedAt,
+    requestStartLogged: true,
+  })
   return sendBuffer(res, upstream.status, upstream.body, upstream.headers)
 }
 

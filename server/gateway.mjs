@@ -19,6 +19,13 @@ import {
   normalizePositiveInt,
   touchGatewayJob,
 } from './db.mjs'
+import {
+  createGatewayRequestId,
+  gatewayDebugLog,
+  gatewayElapsedMs,
+  safeErrorFields,
+  safeProviderFields,
+} from './gatewayDiagnostics.mjs'
 
 const QUEUE_POLL_MS = 25
 const QUEUE_HEARTBEAT_MS = 1000
@@ -35,6 +42,35 @@ const BLOCKED_FORWARD_HEADERS = new Set([
   'origin',
   'referer',
 ])
+
+function headersWithRequestId(headers, requestId) {
+  return {
+    ...headers,
+    'x-gateway-request-id': requestId,
+  }
+}
+
+function abortSourceFromSignal(signal) {
+  if (!signal?.aborted) return ''
+  const reason = signal.reason
+  if (reason && typeof reason === 'object' && 'abortSource' in reason) return reason.abortSource
+  return 'caller_aborted'
+}
+
+function classifyUpstreamError(error, requestSignal) {
+  const abortSource = error?.gatewayAbortSource || abortSourceFromSignal(requestSignal)
+  if (abortSource) return abortSource
+  if (error instanceof Error && error.name === 'AbortError') return 'upstream_abort'
+  return 'upstream_fetch_error'
+}
+
+function shouldLogRouteWait(options, waitReason) {
+  const now = Date.now()
+  const last = options._lastRouteWaitLog || {}
+  if (last.waitReason === waitReason && now - Number(last.at || 0) < 1000) return false
+  options._lastRouteWaitLog = { waitReason, at: now }
+  return true
+}
 
 function responseHeaders(upstreamHeaders) {
   const headers = {}
@@ -220,20 +256,51 @@ function reserveRouteSlot(db, jobId, requestMode, excludedKeyIds, options = {}) 
     const job = db.prepare('SELECT * FROM gateway_jobs WHERE id = ?').get(jobId)
     if (!job) {
       db.exec('ROLLBACK;')
+      gatewayDebugLog('gateway.route.no_job', {
+        requestId: options.requestId,
+        jobId,
+        elapsedMs: gatewayElapsedMs(options.requestStartedAt || options.queueStartedAt),
+      })
       return { state: 'no_job' }
     }
     if (options.enforceFifo && hasEarlierQueuedJob(db, job)) {
       db.exec('ROLLBACK;')
+      if (shouldLogRouteWait(options, 'fifo')) {
+        gatewayDebugLog('gateway.route.wait', {
+          requestId: options.requestId,
+          jobId,
+          elapsedMs: gatewayElapsedMs(options.requestStartedAt || options.queueStartedAt),
+          waitReason: 'fifo',
+        })
+      }
       return { state: 'wait' }
     }
 
     const global = effectiveGlobalCapacity(db)
     if (global.capacity <= 0) {
       db.exec('ROLLBACK;')
+      gatewayDebugLog('gateway.route.no_route', {
+        requestId: options.requestId,
+        jobId,
+        elapsedMs: gatewayElapsedMs(options.requestStartedAt || options.queueStartedAt),
+        routeState: 'no_routes',
+        activeRoutes: global.active,
+        globalCapacity: global.capacity,
+      })
       return { state: 'no_routes' }
     }
     if (global.active >= global.capacity) {
       db.exec('ROLLBACK;')
+      if (shouldLogRouteWait(options, 'global_capacity')) {
+        gatewayDebugLog('gateway.route.wait', {
+          requestId: options.requestId,
+          jobId,
+          elapsedMs: gatewayElapsedMs(options.requestStartedAt || options.queueStartedAt),
+          waitReason: 'global_capacity',
+          activeRoutes: global.active,
+          globalCapacity: global.capacity,
+        })
+      }
       return { state: 'wait' }
     }
 
@@ -265,12 +332,32 @@ function reserveRouteSlot(db, jobId, requestMode, excludedKeyIds, options = {}) 
         updateRouteState(db, provider.id, key.id)
         const updatedJob = markGatewayJobRunning(db, jobId, { provider, key })
         db.exec('COMMIT;')
+        gatewayDebugLog('gateway.route.reserved', {
+          requestId: options.requestId,
+          jobId,
+          leaseId,
+          requestMode,
+          elapsedMs: gatewayElapsedMs(options.requestStartedAt || options.queueStartedAt),
+          providerTimeoutSeconds: timeoutSeconds,
+          ...safeProviderFields(provider, key),
+        })
         return { state: 'reserved', provider, key, leaseId, job: updatedJob }
       }
     }
 
     db.exec('ROLLBACK;')
-    return { state: eligibleKeyCount > 0 ? 'wait' : 'no_routes' }
+    const state = eligibleKeyCount > 0 ? 'wait' : 'no_routes'
+    if (state !== 'wait' || shouldLogRouteWait(options, 'route_capacity')) {
+      gatewayDebugLog(state === 'wait' ? 'gateway.route.wait' : 'gateway.route.no_route', {
+        requestId: options.requestId,
+        jobId,
+        elapsedMs: gatewayElapsedMs(options.requestStartedAt || options.queueStartedAt),
+        routeState: state,
+        waitReason: state === 'wait' ? 'route_capacity' : 'no_eligible_keys',
+        eligibleKeyCount,
+      })
+    }
+    return { state }
   } catch (error) {
     try {
       db.exec('ROLLBACK;')
@@ -285,8 +372,24 @@ async function waitForRouteSlot(db, jobId, requestMode, excludedKeyIds, options 
   const startedAt = Date.now()
   let lastHeartbeatAt = 0
   while (true) {
-    if (options.signal?.aborted) return { state: 'cancelled' }
+    if (options.signal?.aborted) {
+      gatewayDebugLog('gateway.route.cancelled', {
+        requestId: options.requestId,
+        jobId,
+        elapsedMs: gatewayElapsedMs(options.requestStartedAt || startedAt),
+        queueWaitMs: gatewayElapsedMs(startedAt),
+        abortSource: abortSourceFromSignal(options.signal) || 'caller_aborted',
+      })
+      return { state: 'cancelled' }
+    }
     if (Date.now() - startedAt > (options.queueWaitTimeoutMs || QUEUE_WAIT_TIMEOUT_MS)) {
+      gatewayDebugLog('gateway.route.expired', {
+        requestId: options.requestId,
+        jobId,
+        elapsedMs: gatewayElapsedMs(options.requestStartedAt || startedAt),
+        queueWaitMs: gatewayElapsedMs(startedAt),
+        queueWaitTimeoutMs: options.queueWaitTimeoutMs || QUEUE_WAIT_TIMEOUT_MS,
+      })
       return { state: 'expired' }
     }
     if (Date.now() - lastHeartbeatAt >= QUEUE_HEARTBEAT_MS) {
@@ -309,11 +412,29 @@ async function fetchWithProviderTimeout(url, init, provider, requestSignal) {
   throwIfAborted(requestSignal)
   const timeoutSeconds = normalizePositiveInt(provider.timeout ?? 600, 600, 3600)
   const controller = new AbortController()
-  const abortFromRequest = () => controller.abort(requestSignal?.reason)
-  const timeout = setTimeout(() => controller.abort(), timeoutSeconds * 1000)
+  let providerTimeoutFired = false
+  let callerAbortFired = false
+  const abortFromRequest = () => {
+    callerAbortFired = true
+    controller.abort(requestSignal?.reason || { abortSource: 'caller_aborted' })
+  }
+  const timeout = setTimeout(() => {
+    providerTimeoutFired = true
+    controller.abort({ abortSource: 'provider_timeout' })
+  }, timeoutSeconds * 1000)
   requestSignal?.addEventListener('abort', abortFromRequest, { once: true })
   try {
     return await fetch(url, { ...init, signal: controller.signal })
+  } catch (error) {
+    if (error && typeof error === 'object') {
+      error.gatewayAbortSource = providerTimeoutFired
+        ? 'provider_timeout'
+        : callerAbortFired
+          ? 'caller_aborted'
+          : undefined
+      error.gatewayProviderTimeoutSeconds = timeoutSeconds
+    }
+    throw error
   } finally {
     clearTimeout(timeout)
     requestSignal?.removeEventListener('abort', abortFromRequest)
@@ -321,11 +442,23 @@ async function fetchWithProviderTimeout(url, init, provider, requestSignal) {
 }
 
 export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath, options = {}) {
+  const requestId = options.requestId || createGatewayRequestId()
+  const requestStartedAt = options.requestStartedAt || Date.now()
   const requestMode = requestModeForGatewayPath(gatewayPath)
   if (!requestMode) {
     const err = new Error('Unsupported gateway path')
     err.status = 404
     throw err
+  }
+
+  if (!options.requestStartLogged) {
+    gatewayDebugLog('gateway.request.start', {
+      requestId,
+      userId: user.id,
+      gatewayPath,
+      requestMode,
+      method: req.method,
+    })
   }
 
   const contentType = req.headers['content-type'] || ''
@@ -339,9 +472,22 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
     units,
     maxAttempts: queueSettings.maxAttempts,
   })
+  gatewayDebugLog('gateway.job.create', {
+    requestId,
+    jobId: job.id,
+    userId: user.id,
+    gatewayPath,
+    requestMode,
+    units,
+    maxAttempts: queueSettings.maxAttempts,
+    queueConcurrency: queueSettings.concurrency,
+    queueWaitTimeoutMs: options.queueWaitTimeoutMs || QUEUE_WAIT_TIMEOUT_MS,
+    elapsedMs: gatewayElapsedMs(requestStartedAt),
+  })
 
   const excluded = new Set()
   let lastFailure = null
+  let lastFailureClass = ''
   let refunded = false
 
   try {
@@ -355,6 +501,8 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
         signal: options.signal,
         queueWaitTimeoutMs: options.queueWaitTimeoutMs,
         staleSeconds: options.staleSeconds,
+        requestId,
+        requestStartedAt,
       })
       if (!route || route.state === 'no_routes' || route.state === 'no_job') break
       if (route.state === 'cancelled') throw httpError(499, 'Gateway request was cancelled', 'cancelled')
@@ -373,15 +521,55 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
       let upstreamResponse
       let payload
       try {
+        const timeoutSeconds = normalizePositiveInt(provider.timeout ?? 600, 600, 3600)
+        gatewayDebugLog('gateway.upstream.fetch.start', {
+          requestId,
+          jobId: job.id,
+          leaseId,
+          userId: user.id,
+          gatewayPath,
+          requestMode,
+          providerTimeoutSeconds: timeoutSeconds,
+          elapsedMs: gatewayElapsedMs(requestStartedAt),
+          ...safeProviderFields(provider, key),
+        })
         upstreamResponse = await fetchWithProviderTimeout(upstreamUrl, {
           method: req.method,
           headers,
           body: bodyWithModel.body,
         }, provider, options.signal)
+        gatewayDebugLog('gateway.upstream.response.headers', {
+          requestId,
+          jobId: job.id,
+          leaseId,
+          userId: user.id,
+          gatewayPath,
+          requestMode,
+          httpStatus: upstreamResponse.status,
+          upstreamFetchMs: gatewayElapsedMs(startedAt),
+          elapsedMs: gatewayElapsedMs(requestStartedAt),
+          resultClass: 'upstream_http_status',
+          ...safeProviderFields(provider, key),
+        })
         payload = Buffer.from(await upstreamResponse.arrayBuffer())
       } catch (error) {
         const latencyMs = Date.now() - startedAt
         releaseRouteLease(db, leaseId)
+        const abortSource = classifyUpstreamError(error, options.signal)
+        gatewayDebugLog('gateway.upstream.error', {
+          requestId,
+          jobId: job.id,
+          leaseId,
+          userId: user.id,
+          gatewayPath,
+          requestMode,
+          latencyMs,
+          elapsedMs: gatewayElapsedMs(requestStartedAt),
+          abortSource,
+          providerTimeoutSeconds: error?.gatewayProviderTimeoutSeconds,
+          ...safeProviderFields(provider, key),
+          ...safeErrorFields(error),
+        })
         if (options.signal?.aborted) throw httpError(499, 'Gateway request was cancelled', 'cancelled')
         markKeyAttempt(db, key.id, false)
         logUsage(db, {
@@ -395,17 +583,32 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
           latencyMs,
           error: error instanceof Error ? error.message : String(error),
         })
-        const isAbort = error instanceof Error && error.name === 'AbortError'
+        const isTimeout = abortSource === 'provider_timeout' || abortSource === 'upstream_abort'
         lastFailure = {
-          status: isAbort ? 504 : 502,
-          headers: { 'content-type': 'application/json' },
-          body: Buffer.from(JSON.stringify({ error: isAbort ? 'Upstream request timed out' : 'Upstream request failed' })),
+          status: isTimeout ? 504 : 502,
+          headers: headersWithRequestId({ 'content-type': 'application/json' }, requestId),
+          body: Buffer.from(JSON.stringify({ error: isTimeout ? 'Upstream request timed out' : 'Upstream request failed' })),
         }
+        lastFailureClass = abortSource
         continue
       }
 
       const latencyMs = Date.now() - startedAt
       const ok = upstreamResponse.ok
+      gatewayDebugLog('gateway.upstream.body.done', {
+        requestId,
+        jobId: job.id,
+        leaseId,
+        userId: user.id,
+        gatewayPath,
+        requestMode,
+        httpStatus: upstreamResponse.status,
+        latencyMs,
+        elapsedMs: gatewayElapsedMs(requestStartedAt),
+        payloadBytes: payload.length,
+        resultClass: 'upstream_http_status',
+        ...safeProviderFields(provider, key),
+      })
       releaseRouteLease(db, leaseId)
       markKeyAttempt(db, key.id, ok)
       logUsage(db, {
@@ -427,22 +630,36 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
           httpStatus: upstreamResponse.status,
           error: ok ? '' : payload.toString('utf8').slice(0, 1000),
         })
+        gatewayDebugLog(ok ? 'gateway.job.finish' : 'gateway.job.failure', {
+          requestId,
+          jobId: job.id,
+          userId: user.id,
+          gatewayPath,
+          requestMode,
+          jobStatus: ok ? 'succeeded' : 'failed',
+          httpStatus: upstreamResponse.status,
+          latencyMs,
+          elapsedMs: gatewayElapsedMs(requestStartedAt),
+          resultClass: ok ? 'success' : 'upstream_http_status',
+          ...safeProviderFields(provider, key),
+        })
         if (!ok) {
           refundQuota(db, user.id, units)
           refunded = true
         }
         return {
           status: upstreamResponse.status,
-          headers: responseHeaders(upstreamResponse.headers),
+          headers: headersWithRequestId(responseHeaders(upstreamResponse.headers), requestId),
           body: payload,
         }
       }
 
       lastFailure = {
         status: upstreamResponse.status,
-        headers: responseHeaders(upstreamResponse.headers),
+        headers: headersWithRequestId(responseHeaders(upstreamResponse.headers), requestId),
         body: payload,
       }
+      lastFailureClass = 'upstream_http_status'
     }
 
     refundQuota(db, user.id, units)
@@ -451,6 +668,17 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
       status: 'failed',
       httpStatus: lastFailure?.status,
       error: lastFailure ? lastFailure.body.toString('utf8').slice(0, 1000) : 'No enabled provider keys are available',
+    })
+    gatewayDebugLog('gateway.job.failure', {
+      requestId,
+      jobId: job.id,
+      userId: user.id,
+      gatewayPath,
+      requestMode,
+      jobStatus: 'failed',
+      httpStatus: lastFailure?.status,
+      elapsedMs: gatewayElapsedMs(requestStartedAt),
+      resultClass: lastFailure ? lastFailureClass || 'upstream_http_status' : 'no_route',
     })
     if (lastFailure) return lastFailure
     const err = new Error('No enabled provider keys are available')
@@ -462,6 +690,19 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
       status: error.jobStatus || 'failed',
       httpStatus: error.status,
       error: error instanceof Error ? error.message : String(error),
+    })
+    gatewayDebugLog(error.jobStatus === 'cancelled' ? 'gateway.job.finish' : 'gateway.job.failure', {
+      requestId,
+      jobId: job.id,
+      userId: user.id,
+      gatewayPath,
+      requestMode,
+      jobStatus: error.jobStatus || 'failed',
+      httpStatus: error.status,
+      elapsedMs: gatewayElapsedMs(requestStartedAt),
+      abortSource: error.jobStatus === 'cancelled' ? 'caller_aborted' : undefined,
+      resultClass: error.jobStatus === 'cancelled' ? 'caller_aborted' : 'gateway_error',
+      ...safeErrorFields(error),
     })
     throw error
   }
