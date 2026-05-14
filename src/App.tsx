@@ -117,7 +117,7 @@ function ManagedRoot() {
 
   useEffect(() => {
     if (state.status !== 'ready' || !state.auth.user) return
-    const result = buildManagedGatewaySettings(settings)
+    const result = buildManagedGatewaySettings(settings, state.auth.gatewayProfile)
     if (result.changed) {
       setSettings(result.settings)
       showToast('生成服务已准备好', 'success')

@@ -37,7 +37,7 @@ import { completeOidcCallback, createOidcAuthorizationUrl, getOidcConfig, update
 import { proxyGatewayRequest } from './gateway.mjs'
 import { createGatewayRequestId, gatewayDebugLog, gatewayElapsedMs } from './gatewayDiagnostics.mjs'
 import { assertSingleOwnerAdmin } from './permissions.mjs'
-import { nowIso } from './core.mjs'
+import { nowIso, providerSupportsMode } from './core.mjs'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 const projectRoot = resolve(__dirname, '..')
@@ -202,6 +202,37 @@ function adminStats() {
   return { totals, byProvider, byKey, byUser, recent }
 }
 
+function providerHasUsableKey(provider) {
+  return (provider.keys || []).some((key) => key.enabled !== false)
+}
+
+function publicGatewayProfileHint() {
+  const provider = listProviders(db)
+    .filter((item) => item.enabled !== false && providerHasUsableKey(item))
+    .sort((a, b) => {
+      const priority = Number(a.priority ?? 100) - Number(b.priority ?? 100)
+      if (priority !== 0) return priority
+      return String(a.id).localeCompare(String(b.id))
+    })
+    .find((item) => providerSupportsMode(item, 'images') || providerSupportsMode(item, 'responses'))
+
+  if (!provider) {
+    return { model: 'gpt-image-2', timeout: 600, apiMode: 'images' }
+  }
+
+  const supportsResponses = providerSupportsMode(provider, 'responses')
+  const supportsImages = providerSupportsMode(provider, 'images')
+  const apiMode = supportsResponses && (provider.forceResponsesStream || !supportsImages)
+    ? 'responses'
+    : 'images'
+
+  return {
+    model: provider.model || 'gpt-image-2',
+    timeout: provider.timeout || 600,
+    apiMode,
+  }
+}
+
 async function handleAuth(req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/auth/me') {
     const user = getUserFromRequest(db, req)
@@ -209,6 +240,7 @@ async function handleAuth(req, res, url) {
       bootstrapRequired: !hasAdmin(db),
       user: userSessionResponse(user),
       oidc: getOidcConfig(db),
+      gatewayProfile: publicGatewayProfileHint(),
     })
   }
 

@@ -730,7 +730,7 @@ describe('managed gateway queue and concurrency', () => {
         json: {
           name: 'HTTP Provider',
           baseUrl: 'https://upstream.test/v1',
-          apiMode: 'responses',
+          apiMode: 'both',
           forceResponsesStream: true,
           responsesStreamPartialImages: 5,
         },
@@ -740,6 +740,25 @@ describe('managed gateway queue and concurrency', () => {
         name: 'HTTP Provider',
         forceResponsesStream: true,
         responsesStreamPartialImages: 3,
+      })
+
+      const createdKey = await requestJson(`${baseUrl}/api/admin/providers/${created.data.provider.id}/keys`, {
+        method: 'POST',
+        headers: { cookie },
+        json: {
+          name: 'HTTP Key',
+          secret: 'sk-http-provider',
+        },
+      })
+      expect(createdKey.status).toBe(201)
+
+      const meWithStreamingProvider = await requestJson(`${baseUrl}/api/auth/me`, {
+        headers: { cookie },
+      })
+      expect(meWithStreamingProvider.status).toBe(200)
+      expect(meWithStreamingProvider.data.gatewayProfile).toMatchObject({
+        apiMode: 'responses',
+        model: 'gpt-image-2',
       })
 
       const updated = await requestJson(`${baseUrl}/api/admin/providers/${created.data.provider.id}`, {
@@ -754,6 +773,14 @@ describe('managed gateway queue and concurrency', () => {
       expect(updated.data.provider).toMatchObject({
         forceResponsesStream: false,
         responsesStreamPartialImages: 1,
+      })
+
+      const meAfterDisablingStreaming = await requestJson(`${baseUrl}/api/auth/me`, {
+        headers: { cookie },
+      })
+      expect(meAfterDisablingStreaming.status).toBe(200)
+      expect(meAfterDisablingStreaming.data.gatewayProfile).toMatchObject({
+        apiMode: 'images',
       })
 
       const listed = await requestJson(`${baseUrl}/api/admin/providers`, {

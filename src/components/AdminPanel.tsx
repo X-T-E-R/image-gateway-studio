@@ -138,6 +138,12 @@ function providerToDraft(provider: ManagedProvider): ProviderDraft {
   }
 }
 
+function providerManagedApiMode(provider: ManagedProvider): 'images' | 'responses' {
+  if (provider.apiMode === 'responses') return 'responses'
+  if (provider.forceResponsesStream && provider.apiMode !== 'images') return 'responses'
+  return 'images'
+}
+
 function emptyKeyDraft(name = 'default', maxConcurrentRequests = '1'): KeyDraft {
   return { name, secret: '', maxConcurrentRequests }
 }
@@ -266,7 +272,7 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
     const result = buildManagedGatewaySettings(settings, {
       model: primaryProvider?.model || DEFAULT_IMAGES_MODEL,
       timeout: primaryProvider?.timeout || 600,
-      apiMode: primaryProvider?.apiMode === 'responses' ? 'responses' : 'images',
+      apiMode: primaryProvider ? providerManagedApiMode(primaryProvider) : 'images',
     })
     setSettings(result.settings)
     showToast('生成服务已准备好', 'success')

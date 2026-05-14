@@ -32,19 +32,26 @@ export function buildManagedGatewaySettings(
   hint: ManagedGatewayProfileHint = {},
 ): { settings: AppSettings, changed: boolean } {
   const normalized = normalizeSettings(settings)
+  const existing = normalized.profiles.find((profile) => profile.id === MANAGED_GATEWAY_PROFILE_ID)
+  const apiMode = hint.apiMode === 'responses'
+    ? 'responses'
+    : hint.apiMode === 'images'
+      ? 'images'
+      : existing?.apiMode === 'responses'
+        ? 'responses'
+        : 'images'
   const nextProfile = createDefaultOpenAIProfile({
     id: MANAGED_GATEWAY_PROFILE_ID,
     name: MANAGED_GATEWAY_PROFILE_NAME,
     provider: 'openai',
     baseUrl: MANAGED_GATEWAY_BASE_URL,
     apiKey: MANAGED_GATEWAY_PLACEHOLDER_KEY,
-    model: hint.model || DEFAULT_IMAGES_MODEL,
-    timeout: hint.timeout || 600,
-    apiMode: hint.apiMode === 'responses' ? 'responses' : 'images',
+    model: hint.model || existing?.model || DEFAULT_IMAGES_MODEL,
+    timeout: hint.timeout || existing?.timeout || 600,
+    apiMode,
     apiProxy: false,
   })
 
-  const existing = normalized.profiles.find((profile) => profile.id === MANAGED_GATEWAY_PROFILE_ID)
   const profiles = existing
     ? normalized.profiles.map((profile) => profile.id === MANAGED_GATEWAY_PROFILE_ID ? { ...profile, ...nextProfile } : profile)
     : [...normalized.profiles, nextProfile]

@@ -72,6 +72,12 @@ export interface ManagedOidcConfig {
   updatedAt?: string
 }
 
+export interface ManagedGatewayProfileHint {
+  model: string
+  timeout: number
+  apiMode: 'images' | 'responses'
+}
+
 export interface ManagedStats {
   totals: {
     totalRequests: number
@@ -158,6 +164,7 @@ export interface AuthMeResponse {
   bootstrapRequired: boolean
   user: ManagedUser | null
   oidc: ManagedOidcConfig
+  gatewayProfile?: ManagedGatewayProfileHint
 }
 
 export const ADMIN_API_BASE = (import.meta.env.VITE_ADMIN_API_URL ?? '').replace(/\/+$/, '')
