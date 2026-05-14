@@ -36,6 +36,8 @@ export interface ManagedProvider {
   priority: number
   timeout: number
   maxConcurrentRequests: number | null
+  forceResponsesStream: boolean
+  responsesStreamPartialImages: number
   enabled: boolean
   notes: string
   createdAt: string

@@ -137,6 +137,8 @@ export function initSchema(db) {
       priority INTEGER NOT NULL DEFAULT 100,
       timeout INTEGER NOT NULL DEFAULT 600,
       max_concurrent_requests INTEGER,
+      force_responses_stream INTEGER NOT NULL DEFAULT 0,
+      responses_stream_partial_images INTEGER NOT NULL DEFAULT 0,
       enabled INTEGER NOT NULL DEFAULT 1,
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
@@ -265,6 +267,8 @@ function addColumnIfMissing(db, tableName, columnName, definition) {
 
 function runManagedGatewayMigrations(db) {
   addColumnIfMissing(db, 'providers', 'max_concurrent_requests', 'INTEGER')
+  addColumnIfMissing(db, 'providers', 'force_responses_stream', 'INTEGER NOT NULL DEFAULT 0')
+  addColumnIfMissing(db, 'providers', 'responses_stream_partial_images', 'INTEGER NOT NULL DEFAULT 0')
   addColumnIfMissing(db, 'provider_keys', 'max_concurrent_requests', 'INTEGER NOT NULL DEFAULT 1')
 }
 
@@ -315,6 +319,8 @@ function rowToProvider(row) {
     priority: row.priority,
     timeout: row.timeout,
     maxConcurrentRequests: row.max_concurrent_requests == null ? null : Math.max(1, Number(row.max_concurrent_requests)),
+    forceResponsesStream: Boolean(row.force_responses_stream),
+    responsesStreamPartialImages: clampInt(row.responses_stream_partial_images, 0, 0, 3),
     enabled: Boolean(row.enabled),
     notes: row.notes,
     createdAt: row.created_at,
@@ -470,9 +476,10 @@ export function createProvider(db, input) {
   const id = randomUUID()
   db.prepare(`
     INSERT INTO providers (
-      id, name, type, base_url, model, api_mode, priority, timeout, max_concurrent_requests, enabled, notes, created_at, updated_at
+      id, name, type, base_url, model, api_mode, priority, timeout, max_concurrent_requests,
+      force_responses_stream, responses_stream_partial_images, enabled, notes, created_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     String(input.name || 'OpenAI Compatible').trim(),
@@ -483,6 +490,8 @@ export function createProvider(db, input) {
     clampInt(input.priority, 100, -10000, 10000),
     clampInt(input.timeout, 600, 1, 3600),
     normalizeNullablePositiveInt(input.maxConcurrentRequests),
+    input.forceResponsesStream === true ? 1 : 0,
+    clampInt(input.responsesStreamPartialImages, 0, 0, 3),
     input.enabled === false ? 0 : 1,
     String(input.notes || '').trim(),
     timestamp,
@@ -498,7 +507,8 @@ export function updateProvider(db, id, input) {
   db.prepare(`
     UPDATE providers
     SET name = ?, type = ?, base_url = ?, model = ?, api_mode = ?, priority = ?, timeout = ?,
-        max_concurrent_requests = ?, enabled = ?, notes = ?, updated_at = ?
+        max_concurrent_requests = ?, force_responses_stream = ?, responses_stream_partial_images = ?,
+        enabled = ?, notes = ?, updated_at = ?
     WHERE id = ?
   `).run(
     input.name == null ? current.name : String(input.name).trim(),
@@ -509,6 +519,8 @@ export function updateProvider(db, id, input) {
     input.priority == null ? current.priority : clampInt(input.priority, current.priority, -10000, 10000),
     input.timeout == null ? current.timeout : clampInt(input.timeout, current.timeout, 1, 3600),
     input.maxConcurrentRequests === undefined ? current.max_concurrent_requests : normalizeNullablePositiveInt(input.maxConcurrentRequests),
+    input.forceResponsesStream == null ? current.force_responses_stream : input.forceResponsesStream === true ? 1 : 0,
+    input.responsesStreamPartialImages == null ? current.responses_stream_partial_images : clampInt(input.responsesStreamPartialImages, current.responses_stream_partial_images || 0, 0, 3),
     input.enabled == null ? current.enabled : input.enabled === false ? 0 : 1,
     input.notes == null ? current.notes : String(input.notes).trim(),
     timestamp,

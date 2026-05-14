@@ -1,4 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   createProvider,
   createProviderKey,
@@ -27,6 +32,35 @@ function body(payload = { prompt: 'test', n: 1 }) {
   return Buffer.from(JSON.stringify(payload))
 }
 
+function sseResponse(events) {
+  return new Response(events.join(''), {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+function stalledSseResponse(signal) {
+  let sentFirstChunk = false
+  return new Response(new ReadableStream({
+    pull(controller) {
+      if (!sentFirstChunk) {
+        sentFirstChunk = true
+        controller.enqueue(new TextEncoder().encode(': heartbeat\n\n'))
+        return undefined
+      }
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          controller.error(signal.reason)
+          reject(signal.reason)
+        }, { once: true })
+      })
+    },
+  }), {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
 async function waitFor(predicate, timeoutMs = 500) {
   const startedAt = Date.now()
   while (Date.now() - startedAt < timeoutMs) {
@@ -51,11 +85,62 @@ function parseGatewayLogs(spy) {
   return spy.mock.calls.map(([line]) => JSON.parse(line))
 }
 
+async function waitForServer(baseUrl, timeoutMs = 5000) {
+  const startedAt = Date.now()
+  let lastError
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      const result = await requestJson(`${baseUrl}/api/health`)
+      if (result.status === 200) return
+    } catch (error) {
+      lastError = error
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  throw lastError || new Error('Timed out waiting for test server')
+}
+
+async function requestJson(url, options = {}) {
+  const parsed = new URL(url)
+  const bodyText = options.json ? JSON.stringify(options.json) : options.body
+  const headers = {
+    ...(options.json ? { 'content-type': 'application/json' } : {}),
+    ...(options.headers || {}),
+  }
+  if (bodyText != null && headers['content-length'] == null) {
+    headers['content-length'] = Buffer.byteLength(bodyText)
+  }
+  return await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: `${parsed.pathname}${parsed.search}`,
+      method: options.method || 'GET',
+      headers,
+    }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          data: text ? JSON.parse(text) : null,
+        })
+      })
+    })
+    req.on('error', reject)
+    if (bodyText != null) req.write(bodyText)
+    req.end()
+  })
+}
+
 afterEach(() => {
   if (originalGatewayDebug == null) delete process.env.GATEWAY_DEBUG
   else process.env.GATEWAY_DEBUG = originalGatewayDebug
   vi.useRealTimers()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe('managed gateway queue and concurrency', () => {
@@ -65,6 +150,8 @@ describe('managed gateway queue and concurrency', () => {
       name: 'Provider',
       baseUrl: 'https://upstream.test/v1',
       maxConcurrentRequests: 2,
+      forceResponsesStream: true,
+      responsesStreamPartialImages: 5,
     })
     const key = createProviderKey(db, provider.id, {
       name: 'Key',
@@ -73,16 +160,215 @@ describe('managed gateway queue and concurrency', () => {
     })
 
     expect(provider.maxConcurrentRequests).toBe(2)
+    expect(provider.forceResponsesStream).toBe(true)
+    expect(provider.responsesStreamPartialImages).toBe(3)
     expect(key.maxConcurrentRequests).toBe(3)
 
-    const updatedProvider = updateProvider(db, provider.id, { maxConcurrentRequests: 0 })
+    const updatedProvider = updateProvider(db, provider.id, {
+      maxConcurrentRequests: 0,
+      forceResponsesStream: false,
+      responsesStreamPartialImages: -1,
+    })
     const updatedKey = updateProviderKey(db, key.id, { maxConcurrentRequests: 0 })
     expect(updatedProvider.maxConcurrentRequests).toBe(1)
+    expect(updatedProvider.forceResponsesStream).toBe(false)
+    expect(updatedProvider.responsesStreamPartialImages).toBe(0)
     expect(updatedKey.maxConcurrentRequests).toBe(1)
 
     const listed = listProviders(db)
-    expect(listed[0]).toMatchObject({ maxConcurrentRequests: 1 })
+    expect(listed[0]).toMatchObject({
+      maxConcurrentRequests: 1,
+      forceResponsesStream: false,
+      responsesStreamPartialImages: 0,
+    })
     expect(listed[0].keys[0]).toMatchObject({ maxConcurrentRequests: 1 })
+  })
+
+  it('forces Responses SSE upstream requests and aggregates final image output', async () => {
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Responses Provider',
+      baseUrl: 'https://upstream.test/v1',
+      model: 'gpt-image-provider',
+      apiMode: 'responses',
+      forceResponsesStream: true,
+      responsesStreamPartialImages: 2,
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-responses' })
+
+    const calls = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      calls.push(init)
+      return sseResponse([
+        'event: response.output_item.done\n',
+        'data: {"type":"response.output_item.done","item":{"id":"ig_1","type":"image_generation_call","result":"final-b64","size":"1024x1024"}}\n\n',
+        'data: [DONE]\n\n',
+      ])
+    }))
+
+    const result = await proxyGatewayRequest(db, request(), body({
+      model: 'client-model',
+      input: 'test',
+      tools: [{ type: 'image_generation', size: '1024x1024' }],
+    }), user, 'responses')
+
+    expect(result.status).toBe(200)
+    expect(result.headers['content-type']).toBe('application/json')
+    expect(calls).toHaveLength(1)
+    expect(calls[0].headers.accept).toBe('text/event-stream')
+    const upstreamBody = JSON.parse(Buffer.from(calls[0].body).toString('utf8'))
+    expect(upstreamBody).toMatchObject({
+      model: 'gpt-image-provider',
+      stream: true,
+      tools: [{ type: 'image_generation', partial_images: 2 }],
+    })
+    const payload = JSON.parse(result.body.toString('utf8'))
+    expect(payload.output).toEqual([
+      expect.objectContaining({
+        type: 'image_generation_call',
+        result: 'final-b64',
+      }),
+    ])
+  })
+
+  it('synthesizes a compatible Responses payload when early empty response SSE events precede a partial image', async () => {
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Partial Provider',
+      baseUrl: 'https://upstream.test/v1',
+      apiMode: 'responses',
+      forceResponsesStream: true,
+      responsesStreamPartialImages: 1,
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-partial' })
+
+    vi.stubGlobal('fetch', vi.fn(async () => sseResponse([
+      'event: response.created\n',
+      'data: {"type":"response.created","response":{"id":"resp_empty","object":"response","output":[]}}\n\n',
+      'data: {"type":"response.image_generation_call.partial_image","partial_image_b64":"partial-b64"}\n\n',
+      'data: [DONE]\n\n',
+    ])))
+
+    const result = await proxyGatewayRequest(db, request(), body({
+      input: 'test',
+      tools: [{ type: 'image_generation' }],
+    }), user, 'responses')
+
+    expect(result.status).toBe(200)
+    const payload = JSON.parse(result.body.toString('utf8'))
+    expect(payload.output).toEqual([
+      expect.objectContaining({
+        type: 'image_generation_call',
+        result: 'partial-b64',
+      }),
+    ])
+  })
+
+  it('returns normal JSON when forced Responses streaming receives a JSON response', async () => {
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'JSON Fallback Provider',
+      baseUrl: 'https://upstream.test/v1',
+      apiMode: 'responses',
+      forceResponsesStream: true,
+      responsesStreamPartialImages: 2,
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-json-fallback' })
+
+    const upstreamPayload = {
+      id: 'resp_json',
+      object: 'response',
+      output: [{ id: 'ig_json', type: 'image_generation_call', result: 'json-b64' }],
+    }
+    const calls = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      calls.push(init)
+      return new Response(JSON.stringify(upstreamPayload), {
+        status: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      })
+    }))
+
+    const result = await proxyGatewayRequest(db, request(), body({
+      input: 'test',
+      tools: [{ type: 'image_generation' }],
+    }), user, 'responses')
+
+    expect(result.status).toBe(200)
+    expect(result.headers['content-type']).toBe('application/json; charset=utf-8')
+    expect(calls[0].headers.accept).toBe('text/event-stream')
+    const upstreamBody = JSON.parse(Buffer.from(calls[0].body).toString('utf8'))
+    expect(upstreamBody.stream).toBe(true)
+    expect(JSON.parse(result.body.toString('utf8'))).toEqual(upstreamPayload)
+  })
+
+  it('times out while reading a stalled forced Responses SSE body', async () => {
+    process.env.GATEWAY_DEBUG = '1'
+    vi.useFakeTimers()
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Stalled SSE Provider',
+      baseUrl: 'https://stalled-upstream.test/v1',
+      apiMode: 'responses',
+      timeout: 1,
+      forceResponsesStream: true,
+      responsesStreamPartialImages: 1,
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-stalled-sse-secret' })
+
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => stalledSseResponse(init.signal)))
+
+    const result = proxyGatewayRequest(db, request(), body({
+      input: 'test',
+      tools: [{ type: 'image_generation' }],
+    }), user, 'responses')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetch).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1000)
+
+    await expect(result).resolves.toMatchObject({ status: 504 })
+    expect(db.prepare('SELECT COUNT(*) AS count FROM route_locks').get().count).toBe(0)
+    const rawLogs = consoleError.mock.calls.map(([line]) => line).join('\n')
+    expect(rawLogs).not.toContain('sk-stalled-sse-secret')
+    const logs = parseGatewayLogs(consoleError)
+    expect(logs).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        event: 'gateway.upstream.error',
+        abortSource: 'provider_timeout',
+      }),
+      expect.objectContaining({
+        event: 'gateway.job.failure',
+        resultClass: 'provider_timeout',
+      }),
+    ]))
+  })
+
+  it('keeps non-Responses gateway requests non-streaming by default even when provider compatibility is enabled', async () => {
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Images Provider',
+      baseUrl: 'https://upstream.test/v1',
+      forceResponsesStream: true,
+      responsesStreamPartialImages: 3,
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-images' })
+
+    const calls = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      calls.push(init)
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }))
+
+    const result = await proxyGatewayRequest(db, request(), body({ prompt: 'test' }), user, 'images/generations')
+
+    expect(result.status).toBe(200)
+    expect(calls[0].headers.accept).toBeUndefined()
+    expect(JSON.parse(Buffer.from(calls[0].body).toString('utf8')).stream).toBeUndefined()
   })
 
   it('uses another eligible key when one key is saturated', async () => {
@@ -404,5 +690,89 @@ describe('managed gateway queue and concurrency', () => {
         resultClass: 'caller_aborted',
       }),
     ]))
+  })
+
+  it('round-trips Responses streaming provider fields through the admin HTTP API', async () => {
+    const port = 24000 + Math.floor(Math.random() * 10000)
+    const baseUrl = `http://127.0.0.1:${port}`
+    const tempDir = mkdtempSync(join(tmpdir(), 'gpt-image-playground-'))
+    const child = spawn(process.execPath, ['--no-warnings', 'server/app.mjs'], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        APP_SECRET: 'test-admin-api-secret',
+        COOKIE_SECURE: 'false',
+        GPT_IMAGE_PLAYGROUND_DB: join(tempDir, 'test.sqlite'),
+        HOST: '127.0.0.1',
+        PORT: String(port),
+      },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    })
+    child.stderr.resume()
+
+    try {
+      await waitForServer(baseUrl)
+      const bootstrap = await requestJson(`${baseUrl}/api/auth/bootstrap`, {
+        method: 'POST',
+        json: {
+          email: 'owner@example.com',
+          name: 'Owner',
+          password: 'correct horse battery staple',
+        },
+      })
+      expect(bootstrap.status).toBe(200)
+      const cookie = bootstrap.headers['set-cookie']?.[0]
+      expect(cookie).toContain('gip_session=')
+
+      const created = await requestJson(`${baseUrl}/api/admin/providers`, {
+        method: 'POST',
+        headers: { cookie },
+        json: {
+          name: 'HTTP Provider',
+          baseUrl: 'https://upstream.test/v1',
+          apiMode: 'responses',
+          forceResponsesStream: true,
+          responsesStreamPartialImages: 5,
+        },
+      })
+      expect(created.status).toBe(201)
+      expect(created.data.provider).toMatchObject({
+        name: 'HTTP Provider',
+        forceResponsesStream: true,
+        responsesStreamPartialImages: 3,
+      })
+
+      const updated = await requestJson(`${baseUrl}/api/admin/providers/${created.data.provider.id}`, {
+        method: 'PUT',
+        headers: { cookie },
+        json: {
+          forceResponsesStream: false,
+          responsesStreamPartialImages: 1,
+        },
+      })
+      expect(updated.status).toBe(200)
+      expect(updated.data.provider).toMatchObject({
+        forceResponsesStream: false,
+        responsesStreamPartialImages: 1,
+      })
+
+      const listed = await requestJson(`${baseUrl}/api/admin/providers`, {
+        headers: { cookie },
+      })
+      expect(listed.status).toBe(200)
+      expect(listed.data.providers).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          id: created.data.provider.id,
+          forceResponsesStream: false,
+          responsesStreamPartialImages: 1,
+        }),
+      ]))
+    } finally {
+      if (child.exitCode == null) {
+        child.kill()
+        await new Promise((resolve) => child.once('exit', resolve))
+      }
+      rmSync(tempDir, { recursive: true, force: true })
+    }
   })
 })

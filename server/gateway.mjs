@@ -105,6 +105,243 @@ function forwardHeaders(req, contentType) {
   return headers
 }
 
+function setHeaderCaseInsensitive(headers, name, value) {
+  const lowerName = name.toLowerCase()
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerName) delete headers[key]
+  }
+  headers[name] = value
+}
+
+function isJsonContentType(contentType) {
+  return String(contentType || '').toLowerCase().includes('application/json')
+}
+
+function isEventStreamContentType(contentType) {
+  const normalized = String(contentType || '').toLowerCase()
+  return normalized.includes('event-stream')
+}
+
+function clampResponsesPartialImages(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return 0
+  return Math.min(3, Math.max(0, Math.trunc(number)))
+}
+
+function prepareResponsesStreamRequest(provider, gatewayPath, bodyWithModel) {
+  if (gatewayPath !== 'responses' || provider.forceResponsesStream !== true || !isJsonContentType(bodyWithModel.contentType)) {
+    return { ...bodyWithModel, forcedResponsesStream: false }
+  }
+
+  let payload
+  try {
+    payload = JSON.parse(Buffer.from(bodyWithModel.body).toString('utf8'))
+  } catch {
+    return { ...bodyWithModel, forcedResponsesStream: false }
+  }
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { ...bodyWithModel, forcedResponsesStream: false }
+  }
+
+  payload.stream = true
+  const partialImages = clampResponsesPartialImages(provider.responsesStreamPartialImages)
+  if (partialImages > 0 && Array.isArray(payload.tools)) {
+    for (const tool of payload.tools) {
+      if (tool && typeof tool === 'object' && tool.type === 'image_generation') {
+        tool.partial_images = partialImages
+      }
+    }
+  }
+
+  return {
+    body: Buffer.from(JSON.stringify(payload)),
+    contentType: 'application/json',
+    forcedResponsesStream: true,
+    partialImages,
+  }
+}
+
+function normalizeSseFieldValue(value) {
+  return value.startsWith(' ') ? value.slice(1) : value
+}
+
+function hasImageGenerationResult(item) {
+  return item && typeof item === 'object' && item.type === 'image_generation_call' && typeof item.result === 'string' && item.result.trim()
+}
+
+function findPartialImageB64(value, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 8) return ''
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findPartialImageB64(item, depth + 1)
+      if (found) return found
+    }
+    return ''
+  }
+  if (typeof value.partial_image_b64 === 'string' && value.partial_image_b64.trim()) return value.partial_image_b64
+  if (typeof value.b64_json === 'string' && value.b64_json.trim()) return value.b64_json
+  for (const item of Object.values(value)) {
+    const found = findPartialImageB64(item, depth + 1)
+    if (found) return found
+  }
+  return ''
+}
+
+function synthesizeResponsesImagePayload(imageB64) {
+  return {
+    id: `resp_gateway_sse_${randomUUID()}`,
+    object: 'response',
+    created_at: Math.floor(Date.now() / 1000),
+    output: [
+      {
+        id: `ig_gateway_sse_${randomUUID()}`,
+        type: 'image_generation_call',
+        result: imageB64,
+      },
+    ],
+  }
+}
+
+function extractResponsesStreamPayload(eventPayload, state) {
+  if (!eventPayload || typeof eventPayload !== 'object') return
+
+  if (Array.isArray(eventPayload.output) && eventPayload.output.length > 0) {
+    state.finalResponse = eventPayload
+  }
+
+  if (
+    eventPayload.response &&
+    typeof eventPayload.response === 'object' &&
+    Array.isArray(eventPayload.response.output) &&
+    eventPayload.response.output.length > 0
+  ) {
+    state.finalResponse = eventPayload.response
+  }
+
+  if (Array.isArray(eventPayload.output)) {
+    for (const item of eventPayload.output) {
+      if (hasImageGenerationResult(item)) state.outputItems.set(item.id || `item-${state.outputItems.size}`, item)
+    }
+  }
+
+  if (eventPayload.item && hasImageGenerationResult(eventPayload.item)) {
+    state.outputItems.set(eventPayload.item.id || `item-${state.outputItems.size}`, eventPayload.item)
+  }
+
+  if (hasImageGenerationResult(eventPayload)) {
+    state.outputItems.set(eventPayload.id || `item-${state.outputItems.size}`, eventPayload)
+  }
+
+  const partialImageB64 = findPartialImageB64(eventPayload)
+  if (partialImageB64) state.latestPartialImageB64 = partialImageB64
+}
+
+async function readResponsesSsePayload(upstreamResponse, context) {
+  const reader = upstreamResponse.body?.getReader()
+  if (!reader) {
+    return {
+      payload: Buffer.from(JSON.stringify({ output: [] })),
+      eventCount: 0,
+      synthesized: false,
+    }
+  }
+
+  const decoder = new TextDecoder()
+  const state = {
+    eventCount: 0,
+    parseFailures: 0,
+    finalResponse: null,
+    outputItems: new Map(),
+    latestPartialImageB64: '',
+  }
+  let textBuffer = ''
+
+  const processBlock = (block) => {
+    if (!block.trim()) return
+    let eventType = ''
+    const dataLines = []
+    for (const rawLine of block.split('\n')) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+      if (!line || line.startsWith(':')) continue
+      const separator = line.indexOf(':')
+      const field = separator >= 0 ? line.slice(0, separator) : line
+      const value = separator >= 0 ? normalizeSseFieldValue(line.slice(separator + 1)) : ''
+      if (field === 'event') eventType = value
+      if (field === 'data') dataLines.push(value)
+    }
+    if (!dataLines.length) return
+    const data = dataLines.join('\n').trim()
+    if (!data || data === '[DONE]') return
+    state.eventCount += 1
+    try {
+      const parsed = JSON.parse(data)
+      extractResponsesStreamPayload(parsed, state)
+      gatewayDebugLog('gateway.upstream.stream.event', {
+        ...context,
+        streamEventType: eventType || parsed?.type || 'message',
+        eventCount: state.eventCount,
+      })
+    } catch {
+      state.parseFailures += 1
+      gatewayDebugLog('gateway.upstream.stream.error', {
+        ...context,
+        streamEventType: eventType || 'message',
+        eventCount: state.eventCount,
+        resultClass: 'sse_parse_error',
+      })
+    }
+  }
+
+  const consume = (text, final = false) => {
+    textBuffer += text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    let boundary = textBuffer.indexOf('\n\n')
+    while (boundary >= 0) {
+      processBlock(textBuffer.slice(0, boundary))
+      textBuffer = textBuffer.slice(boundary + 2)
+      boundary = textBuffer.indexOf('\n\n')
+    }
+    if (final && textBuffer.trim()) {
+      processBlock(textBuffer)
+      textBuffer = ''
+    }
+  }
+
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    consume(decoder.decode(value, { stream: true }))
+  }
+  consume(decoder.decode(), true)
+
+  let payload
+  let synthesized = false
+  if (state.finalResponse) {
+    payload = state.finalResponse
+  } else if (state.outputItems.size > 0) {
+    payload = {
+      id: `resp_gateway_sse_${randomUUID()}`,
+      object: 'response',
+      created_at: Math.floor(Date.now() / 1000),
+      output: [...state.outputItems.values()],
+    }
+    synthesized = true
+  } else if (state.latestPartialImageB64) {
+    payload = synthesizeResponsesImagePayload(state.latestPartialImageB64)
+    synthesized = true
+  } else {
+    payload = { output: [] }
+    synthesized = true
+  }
+
+  return {
+    payload: Buffer.from(JSON.stringify(payload)),
+    eventCount: state.eventCount,
+    parseFailures: state.parseFailures,
+    synthesized,
+  }
+}
+
 export function reserveQuota(db, userId, units) {
   const user = db.prepare('SELECT id, quota_limit, quota_used FROM users WHERE id = ?').get(userId)
   if (!user) {
@@ -408,30 +645,25 @@ function releaseRouteLease(db, leaseId) {
   db.prepare('DELETE FROM route_locks WHERE id = ?').run(leaseId)
 }
 
-async function fetchWithProviderTimeout(url, init, provider, requestSignal) {
+async function withProviderTimeout(provider, requestSignal, operation) {
   throwIfAborted(requestSignal)
   const timeoutSeconds = normalizePositiveInt(provider.timeout ?? 600, 600, 3600)
   const controller = new AbortController()
-  let providerTimeoutFired = false
-  let callerAbortFired = false
+  let abortSource = ''
   const abortFromRequest = () => {
-    callerAbortFired = true
+    abortSource = abortSourceFromSignal(requestSignal) || 'caller_aborted'
     controller.abort(requestSignal?.reason || { abortSource: 'caller_aborted' })
   }
   const timeout = setTimeout(() => {
-    providerTimeoutFired = true
+    abortSource = 'provider_timeout'
     controller.abort({ abortSource: 'provider_timeout' })
   }, timeoutSeconds * 1000)
   requestSignal?.addEventListener('abort', abortFromRequest, { once: true })
   try {
-    return await fetch(url, { ...init, signal: controller.signal })
+    return await operation(controller.signal, timeoutSeconds)
   } catch (error) {
     if (error && typeof error === 'object') {
-      error.gatewayAbortSource = providerTimeoutFired
-        ? 'provider_timeout'
-        : callerAbortFired
-          ? 'caller_aborted'
-          : undefined
+      error.gatewayAbortSource = abortSource || abortSourceFromSignal(controller.signal) || undefined
       error.gatewayProviderTimeoutSeconds = timeoutSeconds
     }
     throw error
@@ -513,45 +745,97 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
       throwIfAborted(options.signal)
 
       const upstreamUrl = buildUpstreamUrl(provider, gatewayPath)
-      const bodyWithModel = withJsonModelOverride(contentType, bodyBuffer, provider.model)
+      const bodyWithModel = prepareResponsesStreamRequest(
+        provider,
+        gatewayPath,
+        withJsonModelOverride(contentType, bodyBuffer, provider.model),
+      )
       const headers = forwardHeaders(req, bodyWithModel.contentType)
       headers.authorization = `Bearer ${key.secret}`
+      if (bodyWithModel.forcedResponsesStream) {
+        setHeaderCaseInsensitive(headers, 'accept', 'text/event-stream')
+      }
 
       const startedAt = Date.now()
       let upstreamResponse
       let payload
+      let parsedForcedStream = false
       try {
-        const timeoutSeconds = normalizePositiveInt(provider.timeout ?? 600, 600, 3600)
-        gatewayDebugLog('gateway.upstream.fetch.start', {
-          requestId,
-          jobId: job.id,
-          leaseId,
-          userId: user.id,
-          gatewayPath,
-          requestMode,
-          providerTimeoutSeconds: timeoutSeconds,
-          elapsedMs: gatewayElapsedMs(requestStartedAt),
-          ...safeProviderFields(provider, key),
+        await withProviderTimeout(provider, options.signal, async (upstreamSignal, timeoutSeconds) => {
+          gatewayDebugLog('gateway.upstream.fetch.start', {
+            requestId,
+            jobId: job.id,
+            leaseId,
+            userId: user.id,
+            gatewayPath,
+            requestMode,
+            providerTimeoutSeconds: timeoutSeconds,
+            elapsedMs: gatewayElapsedMs(requestStartedAt),
+            ...safeProviderFields(provider, key),
+          })
+          if (bodyWithModel.forcedResponsesStream) {
+            gatewayDebugLog('gateway.upstream.stream.start', {
+              requestId,
+              jobId: job.id,
+              leaseId,
+              userId: user.id,
+              gatewayPath,
+              requestMode,
+              partialImages: bodyWithModel.partialImages || 0,
+              elapsedMs: gatewayElapsedMs(requestStartedAt),
+              ...safeProviderFields(provider, key),
+            })
+          }
+          upstreamResponse = await fetch(upstreamUrl, {
+            method: req.method,
+            headers,
+            body: bodyWithModel.body,
+            signal: upstreamSignal,
+          })
+          gatewayDebugLog('gateway.upstream.response.headers', {
+            requestId,
+            jobId: job.id,
+            leaseId,
+            userId: user.id,
+            gatewayPath,
+            requestMode,
+            httpStatus: upstreamResponse.status,
+            upstreamFetchMs: gatewayElapsedMs(startedAt),
+            elapsedMs: gatewayElapsedMs(requestStartedAt),
+            resultClass: 'upstream_http_status',
+            ...safeProviderFields(provider, key),
+          })
+          const upstreamContentType = upstreamResponse.headers.get('content-type') || ''
+          if (bodyWithModel.forcedResponsesStream && upstreamResponse.ok && isEventStreamContentType(upstreamContentType)) {
+            parsedForcedStream = true
+            const streamResult = await readResponsesSsePayload(upstreamResponse, {
+              requestId,
+              jobId: job.id,
+              leaseId,
+              userId: user.id,
+              gatewayPath,
+              requestMode,
+              ...safeProviderFields(provider, key),
+            })
+            payload = streamResult.payload
+            gatewayDebugLog('gateway.upstream.stream.complete', {
+              requestId,
+              jobId: job.id,
+              leaseId,
+              userId: user.id,
+              gatewayPath,
+              requestMode,
+              eventCount: streamResult.eventCount,
+              parseFailures: streamResult.parseFailures,
+              synthesized: streamResult.synthesized,
+              payloadBytes: payload.length,
+              elapsedMs: gatewayElapsedMs(requestStartedAt),
+              ...safeProviderFields(provider, key),
+            })
+          } else {
+            payload = Buffer.from(await upstreamResponse.arrayBuffer())
+          }
         })
-        upstreamResponse = await fetchWithProviderTimeout(upstreamUrl, {
-          method: req.method,
-          headers,
-          body: bodyWithModel.body,
-        }, provider, options.signal)
-        gatewayDebugLog('gateway.upstream.response.headers', {
-          requestId,
-          jobId: job.id,
-          leaseId,
-          userId: user.id,
-          gatewayPath,
-          requestMode,
-          httpStatus: upstreamResponse.status,
-          upstreamFetchMs: gatewayElapsedMs(startedAt),
-          elapsedMs: gatewayElapsedMs(requestStartedAt),
-          resultClass: 'upstream_http_status',
-          ...safeProviderFields(provider, key),
-        })
-        payload = Buffer.from(await upstreamResponse.arrayBuffer())
       } catch (error) {
         const latencyMs = Date.now() - startedAt
         releaseRouteLease(db, leaseId)
@@ -647,9 +931,13 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
           refundQuota(db, user.id, units)
           refunded = true
         }
+        const returnedHeaders = responseHeaders(upstreamResponse.headers)
+        if (parsedForcedStream && ok) {
+          returnedHeaders['content-type'] = 'application/json'
+        }
         return {
           status: upstreamResponse.status,
-          headers: headersWithRequestId(responseHeaders(upstreamResponse.headers), requestId),
+          headers: headersWithRequestId(returnedHeaders, requestId),
           body: payload,
         }
       }

@@ -20,6 +20,8 @@ type ProviderDraft = {
   priority: string
   timeout: string
   maxConcurrentRequests: string
+  forceResponsesStream: boolean
+  responsesStreamPartialImages: string
 }
 
 type KeyDraft = {
@@ -131,6 +133,8 @@ function providerToDraft(provider: ManagedProvider): ProviderDraft {
     priority: String(provider.priority),
     timeout: String(provider.timeout),
     maxConcurrentRequests: provider.maxConcurrentRequests == null ? '' : String(provider.maxConcurrentRequests),
+    forceResponsesStream: provider.forceResponsesStream,
+    responsesStreamPartialImages: String(provider.responsesStreamPartialImages),
   }
 }
 
@@ -187,6 +191,8 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
     priority: '100',
     timeout: '600',
     maxConcurrentRequests: '',
+    forceResponsesStream: false,
+    responsesStreamPartialImages: '0',
   })
   const [providerDrafts, setProviderDrafts] = useState<Record<string, ProviderDraft>>({})
   const [keyDrafts, setKeyDrafts] = useState<Record<string, KeyDraft>>({})
@@ -502,6 +508,21 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                 <option value="images">Images only</option>
                 <option value="responses">Responses only</option>
               </select>
+              <label className="inline-flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
+                <input
+                  type="checkbox"
+                  checked={providerForm.forceResponsesStream}
+                  onChange={(event) => setProviderForm((form) => ({ ...form, forceResponsesStream: event.target.checked }))}
+                />
+                Responses 强制 SSE
+              </label>
+              <Field
+                label="部分图片事件数"
+                type="number"
+                helper="仅强制 Responses SSE 时生效，0-3。"
+                value={providerForm.responsesStreamPartialImages}
+                onChange={(responsesStreamPartialImages) => setProviderForm((form) => ({ ...form, responsesStreamPartialImages }))}
+              />
               <PrimaryButton
                 type="button"
                 disabled={busy}
@@ -514,6 +535,8 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                     priority: Number(providerForm.priority),
                     timeout: Number(providerForm.timeout),
                     maxConcurrentRequests: toOptionalNumber(providerForm.maxConcurrentRequests),
+                    forceResponsesStream: providerForm.forceResponsesStream,
+                    responsesStreamPartialImages: Number(providerForm.responsesStreamPartialImages),
                     enabled: true,
                   })
                   await loadAdminData()
@@ -633,6 +656,30 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                         <option value="images">Images only</option>
                         <option value="responses">Responses only</option>
                       </select>
+                      <label className="inline-flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
+                        <input
+                          type="checkbox"
+                          checked={providerDraft.forceResponsesStream}
+                          onChange={(event) => setProviderDrafts((drafts) => ({
+                            ...drafts,
+                            [provider.id]: {
+                              ...(drafts[provider.id] ?? providerToDraft(provider)),
+                              forceResponsesStream: event.target.checked,
+                            },
+                          }))}
+                        />
+                        Responses 强制 SSE
+                      </label>
+                      <Field
+                        label="部分图片事件数"
+                        type="number"
+                        helper="仅强制 Responses SSE 时生效，0-3。"
+                        value={providerDraft.responsesStreamPartialImages}
+                        onChange={(responsesStreamPartialImages) => setProviderDrafts((drafts) => ({
+                          ...drafts,
+                          [provider.id]: { ...(drafts[provider.id] ?? providerToDraft(provider)), responsesStreamPartialImages },
+                        }))}
+                      />
                       <PrimaryButton
                         type="button"
                         disabled={busy}
@@ -645,6 +692,8 @@ export default function AdminPanel({ surface = 'admin' }: AdminPanelProps) {
                             priority: Number(providerDraft.priority),
                             timeout: Number(providerDraft.timeout),
                             maxConcurrentRequests: toOptionalNumber(providerDraft.maxConcurrentRequests),
+                            forceResponsesStream: providerDraft.forceResponsesStream,
+                            responsesStreamPartialImages: Number(providerDraft.responsesStreamPartialImages),
                           })
                           setProviderDrafts((drafts) => ({
                             ...drafts,
