@@ -1,7 +1,7 @@
 {
-  "name": "GPT Image Playground",
-  "short_name": "GPT Image",
-  "description": "GPT Image Playground 图像生成工作台",
+  "name": "Image Gateway Studio",
+  "short_name": "Image Gateway",
+  "description": "Image Gateway Studio 图像生成工作台",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

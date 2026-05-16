@@ -1,4 +1,4 @@
-name: Deploy to GitHub Pages
+name: Deploy Personal Static Pages
 
 on:
   push:
@@ -22,11 +22,16 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
 
       - run: npm ci
-      - run: npm run build
+      - name: Build personal/static mode
+        env:
+          # Pages is the personal/static playground build only. The recommended
+          # public team deployment is the managed Docker image served by Node.
+          VITE_MANAGED_PUBLIC_MODE: "false"
+        run: npm run build
 
       - uses: actions/upload-pages-artifact@v3
         with:

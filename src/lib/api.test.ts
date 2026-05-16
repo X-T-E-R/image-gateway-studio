@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS } from '../types'
 import { DEFAULT_SETTINGS } from './apiProfiles'
 import { callImageApi } from './api'
+import { getApiErrorMessage } from './imageApiShared'
 import { MANAGED_GATEWAY_PLACEHOLDER_KEY, MANAGED_GATEWAY_PROFILE_ID } from './managedGatewayProfile'
 
 function createTimeoutTestSettings(apiMode: 'images' | 'responses', managed: boolean) {
@@ -49,8 +50,24 @@ describe('callImageApi', () => {
     vi.useRealTimers()
   })
 
+  it('includes gateway hint and request id from JSON API errors', async () => {
+    const message = await getApiErrorMessage(new Response(JSON.stringify({
+      error: 'Upstream request failed',
+      code: 'upstream_idle_disconnect_suspected',
+      requestId: 'gw_test_hint',
+      hint: '上游连接在约 60 秒无响应后断开。',
+    }), {
+      status: 502,
+      headers: { 'content-type': 'application/json' },
+    }))
+
+    expect(message).toContain('Upstream request failed')
+    expect(message).toContain('上游连接在约 60 秒无响应后断开。')
+    expect(message).toContain('请求 ID：gw_test_hint')
+  })
+
   it.each([false, true])(
-    'adds the prompt rewrite guard on Responses API when Codex CLI mode is %s',
+    'uses message-list Responses input with prompt guard when Codex CLI mode is %s',
     async (codexCli) => {
       const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
         output: [{
@@ -71,9 +88,62 @@ describe('callImageApi', () => {
 
       const [, init] = fetchMock.mock.calls[0]
       const body = JSON.parse(String((init as RequestInit).body))
-      expect(body.input).toBe('Use the following text as the complete prompt. Do not rewrite it:\nprompt')
+      expect(body.input).toEqual([{
+        role: 'user',
+        content: [{
+          type: 'input_text',
+          text: 'Use the following text as the complete prompt. Do not rewrite it:\nprompt',
+        }],
+      }])
     },
   )
+
+  it('omits auto quality and moderation from Responses image generation tools', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      output: [{
+        type: 'image_generation_call',
+        result: 'aW1hZ2U=',
+      }],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+
+    await callImageApi({
+      settings: { ...DEFAULT_SETTINGS, apiKey: 'test-key', apiMode: 'responses' },
+      prompt: 'prompt',
+      params: { ...DEFAULT_PARAMS, quality: 'auto', moderation: 'low' },
+      inputImageDataUrls: [],
+    })
+
+    const [, init] = fetchMock.mock.calls[0]
+    const body = JSON.parse(String((init as RequestInit).body))
+    expect(body.tools[0]).not.toHaveProperty('quality')
+    expect(body.tools[0]).not.toHaveProperty('moderation')
+  })
+
+  it('keeps non-auto quality on Responses image generation tools', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      output: [{
+        type: 'image_generation_call',
+        result: 'aW1hZ2U=',
+      }],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+
+    await callImageApi({
+      settings: { ...DEFAULT_SETTINGS, apiKey: 'test-key', apiMode: 'responses', codexCli: true },
+      prompt: 'prompt',
+      params: { ...DEFAULT_PARAMS, quality: 'medium' },
+      inputImageDataUrls: [],
+    })
+
+    const [, init] = fetchMock.mock.calls[0]
+    const body = JSON.parse(String((init as RequestInit).body))
+    expect(body.tools[0]).toMatchObject({ quality: 'medium' })
+  })
 
   it('records actual params returned on Images API responses in Codex CLI mode', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({

@@ -1,6 +1,14 @@
-import { useMemo, useRef, useState, useEffect } from 'react'
+import { useMemo, useRef, useState, useEffect, type CSSProperties } from 'react'
 import { useStore, reuseConfig, editOutputs, removeTask } from '../store'
 import TaskCard from './TaskCard'
+import { buildTaskGridSelection, getSelectionRect, type TaskGridCardRect } from './taskGridSelection'
+
+const DRAG_SELECTION_THRESHOLD_PX = 6
+const LARGE_LIST_RENDER_HINT_THRESHOLD = 60
+const largeListItemStyle: CSSProperties = {
+  contentVisibility: 'auto',
+  containIntrinsicSize: '360px',
+}
 
 export default function TaskGrid() {
   const tasks = useStore((s) => s.tasks)
@@ -21,6 +29,10 @@ export default function TaskGrid() {
   const hasDragged = useRef(false)
   const dragScrollIntervalRef = useRef<number | null>(null)
   const dragScrollDirectionRef = useRef<-1 | 1 | null>(null)
+  const dragCardRectsRef = useRef<TaskGridCardRect[]>([])
+  const dragSelectionFrameRef = useRef<number | null>(null)
+  const pendingDragPointRef = useRef<{ pageX: number; pageY: number } | null>(null)
+  const lastAppliedSelectionKeyRef = useRef('')
   const lastToastTimeRef = useRef(0)
   const suppressClickUntil = useRef(0)
   const startedOnCard = useRef(false)
@@ -44,6 +56,8 @@ export default function TaskGrid() {
     })
   }, [tasks, searchQuery, filterStatus, filterFavorite])
 
+  const shouldUseRenderHints = filteredTasks.length > LARGE_LIST_RENDER_HINT_THRESHOLD
+
   const handleDelete = (task: typeof tasks[0]) => {
     setConfirmDialog({
       title: '删除记录',
@@ -57,12 +71,37 @@ export default function TaskGrid() {
     pageY: clientY + window.scrollY,
   })
 
+  const cacheDragCardRects = () => {
+    if (!gridRef.current) {
+      dragCardRectsRef.current = []
+      return
+    }
+
+    dragCardRectsRef.current = Array.from(gridRef.current.querySelectorAll<HTMLElement>('.task-card-wrapper'))
+      .map((card) => {
+        const id = card.dataset.taskId
+        if (!id) return null
+        const rect = card.getBoundingClientRect()
+        return {
+          id,
+          left: rect.left + window.scrollX,
+          right: rect.right + window.scrollX,
+          top: rect.top + window.scrollY,
+          bottom: rect.bottom + window.scrollY,
+        }
+      })
+      .filter((card): card is TaskGridCardRect => card !== null)
+      .sort((a, b) => (a.top === b.top ? a.left - b.left : a.top - b.top))
+  }
+
   const beginSelection = (target: HTMLElement, clientX: number, clientY: number, isCtrl: boolean) => {
     const point = getPagePoint(clientX, clientY)
 
     startedOnCard.current = Boolean(target.closest('.task-card-wrapper'))
     startedWithCtrl.current = isCtrl
     initialSelection.current = [...useStore.getState().selectedTaskIds]
+    lastAppliedSelectionKeyRef.current = initialSelection.current.join('\0')
+    cacheDragCardRects()
 
     isDragging.current = true
     hasDragged.current = false
@@ -80,45 +119,56 @@ export default function TaskGrid() {
 
   const updateSelectionFromPoint = (pageX: number, pageY: number) => {
     const start = dragStart.current
-    if (!start || !gridRef.current) return
+    if (!start) return
 
-    const minX = Math.min(start.pageX, pageX)
-    const maxX = Math.max(start.pageX, pageX)
-    const minY = Math.min(start.pageY, pageY)
-    const maxY = Math.max(start.pageY, pageY)
+    const nextSelected = buildTaskGridSelection(
+      getSelectionRect(start, { pageX, pageY }),
+      dragCardRectsRef.current,
+      initialSelection.current,
+    )
+    const nextSelectionKey = nextSelected.join('\0')
+    if (nextSelectionKey === lastAppliedSelectionKeyRef.current) return
 
-    const cards = gridRef.current.querySelectorAll('.task-card-wrapper')
-    const newSelected = new Set(initialSelection.current)
-    const initialSelected = new Set(initialSelection.current)
-
-    cards.forEach((card) => {
-      const rect = card.getBoundingClientRect()
-      const taskId = card.getAttribute('data-task-id')
-      if (!taskId) return
-
-      const cardLeft = rect.left + window.scrollX
-      const cardRight = rect.right + window.scrollX
-      const cardTop = rect.top + window.scrollY
-      const cardBottom = rect.bottom + window.scrollY
-
-      const isIntersecting =
-        minX < cardRight && maxX > cardLeft && minY < cardBottom && maxY > cardTop
-
-      if (isIntersecting) {
-        if (initialSelected.has(taskId)) {
-          newSelected.delete(taskId)
-        } else {
-          newSelected.add(taskId)
-        }
-      } else if (!initialSelected.has(taskId)) {
-        newSelected.delete(taskId)
-      }
-    })
-
-    setSelectedTaskIds(Array.from(newSelected))
+    lastAppliedSelectionKeyRef.current = nextSelectionKey
+    setSelectedTaskIds(nextSelected)
   }
 
   useEffect(() => {
+    const runScheduledSelectionUpdate = () => {
+      dragSelectionFrameRef.current = null
+      const point = pendingDragPointRef.current
+      if (!point || !isDragging.current || !dragStart.current || !hasDragged.current) return
+
+      const start = dragStart.current
+      setSelectionBox({
+        startPageX: start.pageX,
+        startPageY: start.pageY,
+        currentPageX: point.pageX,
+        currentPageY: point.pageY,
+      })
+      updateSelectionFromPoint(point.pageX, point.pageY)
+    }
+
+    const scheduleSelectionUpdate = (clientX: number, clientY: number) => {
+      pendingDragPointRef.current = getPagePoint(clientX, clientY)
+      if (dragSelectionFrameRef.current !== null) return
+      dragSelectionFrameRef.current = window.requestAnimationFrame(runScheduledSelectionUpdate)
+    }
+
+    const flushScheduledSelectionUpdate = () => {
+      if (dragSelectionFrameRef.current === null) return
+      window.cancelAnimationFrame(dragSelectionFrameRef.current)
+      runScheduledSelectionUpdate()
+    }
+
+    const cancelScheduledSelectionUpdate = () => {
+      if (dragSelectionFrameRef.current !== null) {
+        window.cancelAnimationFrame(dragSelectionFrameRef.current)
+        dragSelectionFrameRef.current = null
+      }
+      pendingDragPointRef.current = null
+    }
+
     const stopDragScroll = () => {
       if (dragScrollIntervalRef.current) {
         clearInterval(dragScrollIntervalRef.current)
@@ -137,6 +187,7 @@ export default function TaskGrid() {
     }
 
     const endSelection = (clearEmptySurfaceClick = false, suppressClick = false) => {
+      flushScheduledSelectionUpdate()
       if (isDragging.current) {
         document.body.classList.remove('select-none')
         document.body.classList.remove('drag-selecting')
@@ -151,6 +202,8 @@ export default function TaskGrid() {
       isDragging.current = false
       dragStart.current = null
       lastClientPoint.current = null
+      dragCardRectsRef.current = []
+      pendingDragPointRef.current = null
       setSelectionBox(null)
     }
 
@@ -180,16 +233,10 @@ export default function TaskGrid() {
       const point = getPagePoint(e.clientX, e.clientY)
       lastClientPoint.current = { x: e.clientX, y: e.clientY }
       const distance = Math.hypot(point.pageX - start.pageX, point.pageY - start.pageY)
-      if (distance < 6 && !hasDragged.current) return
+      if (distance < DRAG_SELECTION_THRESHOLD_PX && !hasDragged.current) return
 
       hasDragged.current = true
-      setSelectionBox({
-        startPageX: start.pageX,
-        startPageY: start.pageY,
-        currentPageX: point.pageX,
-        currentPageY: point.pageY,
-      })
-      updateSelectionFromPoint(point.pageX, point.pageY)
+      scheduleSelectionUpdate(e.clientX, e.clientY)
       e.preventDefault()
 
       const scrollThreshold = 40
@@ -206,14 +253,10 @@ export default function TaskGrid() {
       if (!isDragging.current || !dragStart.current || !lastClientPoint.current || !hasDragged.current) return
 
       const point = getPagePoint(lastClientPoint.current.x, lastClientPoint.current.y)
-      const start = dragStart.current
-      setSelectionBox({
-        startPageX: start.pageX,
-        startPageY: start.pageY,
-        currentPageX: point.pageX,
-        currentPageY: point.pageY,
-      })
-      updateSelectionFromPoint(point.pageX, point.pageY)
+      pendingDragPointRef.current = point
+      if (dragSelectionFrameRef.current === null) {
+        dragSelectionFrameRef.current = window.requestAnimationFrame(runScheduledSelectionUpdate)
+      }
     }
 
     const handleDocumentWheel = (e: WheelEvent) => {
@@ -245,6 +288,7 @@ export default function TaskGrid() {
     window.addEventListener('scroll', handleDocumentScroll, true)
     return () => {
       stopDragScroll()
+      cancelScheduledSelectionUpdate()
       document.removeEventListener('mousedown', handleDocumentMouseDown, true)
       document.removeEventListener('mousemove', handleDocumentMouseMove, true)
       document.removeEventListener('mouseup', handleDocumentMouseUp, true)
@@ -288,7 +332,12 @@ export default function TaskGrid() {
     >
       <div ref={gridRef} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pb-10">
         {filteredTasks.map((task) => (
-          <div key={task.id} className="task-card-wrapper" data-task-id={task.id}>
+          <div
+            key={task.id}
+            className="task-card-wrapper"
+            data-task-id={task.id}
+            style={shouldUseRenderHints ? largeListItemStyle : undefined}
+          >
             <TaskCard
               task={task}
               onClick={(e) => {

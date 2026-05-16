@@ -1,16 +1,28 @@
 import { randomBytes, createCipheriv, createDecipheriv, createHash, randomUUID } from 'node:crypto'
-import { dirname, resolve } from 'node:path'
-import { mkdirSync } from 'node:fs'
+import { dirname, extname, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
-import { clampInt, maskSecret, normalizeNullableInt, nowIso } from './core.mjs'
+import { clampInt, maskSecret, normalizeNullableInt, nowIso, providerSupportsMode, safeJsonParse, sanitizePersistedError } from './core.mjs'
 
-const DEFAULT_DB_PATH = 'data/gpt-image-playground.sqlite'
+const DEFAULT_DB_PATH = 'data/image-gateway-studio.sqlite'
+const LEGACY_DEFAULT_DB_PATH = 'data/gpt-image-playground.sqlite'
+const DEFAULT_ASSET_DIR = 'data/assets'
 const SECRET_PREFIX = 'enc:v1:'
 const PLAIN_PREFIX = 'plain:v1:'
 const DEFAULT_GATEWAY_QUEUE_STALE_SECONDS = 15 * 60
+const MANAGED_PUBLIC_ENV_KEYS = [
+  'IMAGE_GATEWAY_STUDIO_PUBLIC_MANAGED',
+  'IMAGE_GATEWAY_STUDIO_MANAGED_PUBLIC',
+  'GPT_IMAGE_PLAYGROUND_PUBLIC_MANAGED',
+  'GPT_IMAGE_PLAYGROUND_MANAGED_PUBLIC',
+  'MANAGED_PUBLIC_MODE',
+]
 
 export function getDatabasePath() {
-  return process.env.GPT_IMAGE_PLAYGROUND_DB || process.env.DATABASE_PATH || DEFAULT_DB_PATH
+  if (process.env.IMAGE_GATEWAY_STUDIO_DB || process.env.GPT_IMAGE_PLAYGROUND_DB || process.env.DATABASE_PATH) {
+    return process.env.IMAGE_GATEWAY_STUDIO_DB || process.env.GPT_IMAGE_PLAYGROUND_DB || process.env.DATABASE_PATH
+  }
+  return existsSync(LEGACY_DEFAULT_DB_PATH) ? LEGACY_DEFAULT_DB_PATH : DEFAULT_DB_PATH
 }
 
 export function openDatabase(dbPath = getDatabasePath()) {
@@ -120,6 +132,7 @@ export function initSchema(db) {
     CREATE TABLE IF NOT EXISTS oidc_states (
       state TEXT PRIMARY KEY,
       code_verifier TEXT NOT NULL,
+      nonce TEXT,
       invite_code_hash TEXT,
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL
@@ -139,6 +152,7 @@ export function initSchema(db) {
       max_concurrent_requests INTEGER,
       force_responses_stream INTEGER NOT NULL DEFAULT 0,
       responses_stream_partial_images INTEGER NOT NULL DEFAULT 0,
+      append_size_to_prompt INTEGER NOT NULL DEFAULT 0,
       enabled INTEGER NOT NULL DEFAULT 1,
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
@@ -162,6 +176,126 @@ export function initSchema(db) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_provider_keys_provider_id ON provider_keys(provider_id);
+
+    CREATE TABLE IF NOT EXISTS provider_groups (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS provider_group_members (
+      provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+      group_id TEXT NOT NULL REFERENCES provider_groups(id) ON DELETE CASCADE,
+      PRIMARY KEY (provider_id, group_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_provider_group_members_group_id ON provider_group_members(group_id);
+
+    CREATE TABLE IF NOT EXISTS user_group_members (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      group_id TEXT NOT NULL REFERENCES provider_groups(id) ON DELETE CASCADE,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (user_id, group_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_user_group_members_group_id ON user_group_members(group_id);
+
+    CREATE TABLE IF NOT EXISTS managed_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS prompt_templates (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL,
+      owner_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      body TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      CHECK (scope IN ('shared', 'user'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_prompt_templates_owner_user_id ON prompt_templates(owner_user_id);
+
+    CREATE TABLE IF NOT EXISTS generation_tasks (
+      id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'running',
+      raw_prompt TEXT NOT NULL DEFAULT '',
+      submitted_prompt TEXT NOT NULL DEFAULT '',
+      params_json TEXT NOT NULL DEFAULT '{}',
+      provider_id TEXT,
+      provider_name TEXT NOT NULL DEFAULT '',
+      profile_id TEXT,
+      profile_name TEXT NOT NULL DEFAULT '',
+      group_id TEXT,
+      group_name TEXT NOT NULL DEFAULT '',
+      template_id TEXT,
+      template_name TEXT NOT NULL DEFAULT '',
+      gateway_job_id TEXT REFERENCES gateway_jobs(id) ON DELETE SET NULL,
+      error TEXT NOT NULL DEFAULT '',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      favorite INTEGER NOT NULL DEFAULT 0,
+      deleted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_generation_tasks_user_updated ON generation_tasks(user_id, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_generation_tasks_status ON generation_tasks(status);
+    CREATE INDEX IF NOT EXISTS idx_generation_tasks_group_id ON generation_tasks(group_id);
+    CREATE INDEX IF NOT EXISTS idx_generation_tasks_template_id ON generation_tasks(template_id);
+    CREATE INDEX IF NOT EXISTS idx_generation_tasks_gateway_job_id ON generation_tasks(gateway_job_id);
+
+    CREATE TABLE IF NOT EXISTS generation_assets (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL REFERENCES generation_tasks(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL DEFAULT 'output',
+      storage_kind TEXT NOT NULL DEFAULT 'url',
+      path TEXT,
+      url TEXT,
+      mime_type TEXT NOT NULL DEFAULT '',
+      bytes INTEGER NOT NULL DEFAULT 0,
+      width INTEGER,
+      height INTEGER,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      CHECK (kind IN ('input', 'mask', 'output'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_generation_assets_task_id ON generation_assets(task_id);
+    CREATE INDEX IF NOT EXISTS idx_generation_assets_kind ON generation_assets(kind);
+
+    CREATE TABLE IF NOT EXISTS announcements (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      level TEXT NOT NULL DEFAULT 'info',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      starts_at TEXT,
+      ends_at TEXT,
+      created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_announcements_enabled_window ON announcements(enabled, starts_at, ends_at);
+
+    CREATE TABLE IF NOT EXISTS announcement_reads (
+      announcement_id TEXT NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      read_at TEXT,
+      dismissed_at TEXT,
+      PRIMARY KEY (announcement_id, user_id)
+    );
 
     CREATE TABLE IF NOT EXISTS route_state (
       provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
@@ -269,11 +403,27 @@ function runManagedGatewayMigrations(db) {
   addColumnIfMissing(db, 'providers', 'max_concurrent_requests', 'INTEGER')
   addColumnIfMissing(db, 'providers', 'force_responses_stream', 'INTEGER NOT NULL DEFAULT 0')
   addColumnIfMissing(db, 'providers', 'responses_stream_partial_images', 'INTEGER NOT NULL DEFAULT 0')
+  addColumnIfMissing(db, 'providers', 'append_size_to_prompt', 'INTEGER NOT NULL DEFAULT 0')
   addColumnIfMissing(db, 'provider_keys', 'max_concurrent_requests', 'INTEGER NOT NULL DEFAULT 1')
+  addColumnIfMissing(db, 'oidc_states', 'nonce', 'TEXT')
 }
 
 function secretKey(appSecret) {
   return createHash('sha256').update(String(appSecret || '')).digest()
+}
+
+export function isManagedPublicMode(env = process.env) {
+  const isTruthy = (value) => ['1', 'true', 'yes', 'on'].includes(String(value || '').toLowerCase())
+  return env.NODE_ENV === 'production'
+    || MANAGED_PUBLIC_ENV_KEYS.some((key) => isTruthy(env[key]))
+}
+
+export function assertCanWriteSecret(appSecret = process.env.APP_SECRET || '', label = 'secret') {
+  if (isManagedPublicMode() && !appSecret) {
+    const err = new Error(`APP_SECRET is required before saving ${label} in production managed mode`)
+    err.status = 400
+    throw err
+  }
 }
 
 export function encryptSecret(plainText, appSecret = process.env.APP_SECRET || '') {
@@ -321,6 +471,7 @@ function rowToProvider(row) {
     maxConcurrentRequests: row.max_concurrent_requests == null ? null : Math.max(1, Number(row.max_concurrent_requests)),
     forceResponsesStream: Boolean(row.force_responses_stream),
     responsesStreamPartialImages: clampInt(row.responses_stream_partial_images, 0, 0, 3),
+    appendSizeToPrompt: Boolean(row.append_size_to_prompt),
     enabled: Boolean(row.enabled),
     notes: row.notes,
     createdAt: row.created_at,
@@ -363,13 +514,316 @@ export function publicUser(row) {
   }
 }
 
+function rowToGroup(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    enabled: Boolean(row.enabled),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function rowToTemplate(row) {
+  return {
+    id: row.id,
+    scope: row.scope,
+    ownerUserId: row.owner_user_id,
+    name: row.name,
+    body: row.body,
+    enabled: Boolean(row.enabled),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function parseJsonColumn(value, fallback) {
+  return safeJsonParse(String(value || ''), fallback)
+}
+
+function rowToGenerationAsset(row) {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    kind: row.kind,
+    storageKind: row.storage_kind,
+    url: row.url,
+    mimeType: row.mime_type,
+    bytes: Number(row.bytes || 0),
+    width: row.width == null ? null : Number(row.width),
+    height: row.height == null ? null : Number(row.height),
+    metadata: parseJsonColumn(row.metadata_json, {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function safeAssetMetadata(metadata) {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return {}
+  const safe = { ...metadata }
+  delete safe.path
+  delete safe.filePath
+  delete safe.filesystemPath
+  delete safe.absolutePath
+  return safe
+}
+
+function rowToGenerationTask(row, assets = []) {
+  const metadata = parseJsonColumn(row.metadata_json, {})
+  return {
+    id: row.id,
+    userId: row.user_id,
+    status: row.status,
+    rawPrompt: row.raw_prompt,
+    submittedPrompt: row.submitted_prompt,
+    prompt: row.submitted_prompt || row.raw_prompt,
+    params: parseJsonColumn(row.params_json, {}),
+    providerId: row.provider_id,
+    providerName: row.provider_name,
+    profileId: row.profile_id,
+    apiProfileId: row.profile_id,
+    profileName: row.profile_name,
+    apiProfileName: row.profile_name,
+    groupId: row.group_id,
+    gatewayGroupId: row.group_id,
+    groupName: row.group_name,
+    gatewayGroupName: row.group_name,
+    templateId: row.template_id,
+    promptTemplateId: row.template_id,
+    templateName: row.template_name,
+    promptTemplateName: row.template_name,
+    gatewayJobId: row.gateway_job_id,
+    error: row.error || null,
+    metadata,
+    clientTaskId: metadata.clientTaskId ?? null,
+    apiProvider: metadata.apiProvider ?? null,
+    apiModel: metadata.apiModel ?? null,
+    inputImageIds: Array.isArray(metadata.inputImageIds) ? metadata.inputImageIds : [],
+    maskTargetImageId: metadata.maskTargetImageId ?? null,
+    maskImageId: metadata.maskImageId ?? null,
+    outputImages: Array.isArray(metadata.outputImages) ? metadata.outputImages : [],
+    rawImageUrls: Array.isArray(metadata.rawImageUrls) ? metadata.rawImageUrls : [],
+    elapsed: typeof metadata.elapsed === 'number' ? metadata.elapsed : null,
+    favorite: Boolean(row.favorite),
+    deleted: Boolean(row.deleted),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    finishedAt: row.finished_at,
+    assets,
+  }
+}
+
+function rowToAnnouncement(row, readRow = null) {
+  return {
+    id: row.id,
+    title: row.title,
+    body: row.body,
+    level: row.level,
+    enabled: Boolean(row.enabled),
+    startsAt: row.starts_at,
+    endsAt: row.ends_at,
+    createdBy: row.created_by,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    readAt: readRow?.read_at || row.read_at || null,
+    dismissedAt: readRow?.dismissed_at || row.dismissed_at || null,
+    dismissed: Boolean(readRow?.dismissed_at || row.dismissed_at),
+    read: Boolean(readRow?.read_at || row.read_at),
+  }
+}
+
+function normalizeTaskStatus(value, fallback = 'running') {
+  const status = String(value || '').trim()
+  if (['pending', 'queued', 'running', 'succeeded', 'failed', 'cancelled', 'expired', 'done', 'error'].includes(status)) {
+    return status
+  }
+  return fallback
+}
+
+function cleanString(value, fallback = '', maxLength = 4000) {
+  if (value == null) return fallback
+  return String(value).slice(0, maxLength)
+}
+
+function cleanNullableString(value, maxLength = 4000) {
+  const text = cleanString(value, '', maxLength).trim()
+  return text || null
+}
+
+function jsonText(value, fallback = {}) {
+  if (value == null) return JSON.stringify(fallback)
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return JSON.stringify(fallback)
+  }
+}
+
+function generationTaskMetadata(input = {}, currentJson = '{}') {
+  const current = parseJsonColumn(currentJson, {})
+  const metadata = {
+    ...current,
+    ...(input.metadata && typeof input.metadata === 'object' ? input.metadata : {}),
+  }
+  for (const key of [
+    'clientTaskId',
+    'apiProvider',
+    'apiModel',
+    'inputImageIds',
+    'maskTargetImageId',
+    'maskImageId',
+    'outputImages',
+    'rawImageUrls',
+    'elapsed',
+  ]) {
+    if (input[key] !== undefined) metadata[key] = input[key]
+  }
+  return jsonText(metadata)
+}
+
+function normalizeAssetKind(value) {
+  return value === 'input' || value === 'mask' || value === 'output' ? value : 'output'
+}
+
+function normalizeAnnouncementLevel(value) {
+  const level = String(value || '').trim()
+  return ['info', 'success', 'warning', 'error'].includes(level) ? level : 'info'
+}
+
+function extensionForMime(mimeType) {
+  const normalized = String(mimeType || '').toLowerCase().split(';')[0].trim()
+  if (normalized === 'image/jpeg') return '.jpg'
+  if (normalized === 'image/png') return '.png'
+  if (normalized === 'image/webp') return '.webp'
+  if (normalized === 'image/gif') return '.gif'
+  return extname(normalized) || '.bin'
+}
+
+function writeInlineAssetFile(taskId, asset) {
+  const dataUrl = typeof asset.dataUrl === 'string' ? asset.dataUrl : ''
+  const base64 = typeof asset.b64Json === 'string' ? asset.b64Json : typeof asset.base64 === 'string' ? asset.base64 : ''
+  let mimeType = cleanString(asset.mimeType || asset.mime || '', '', 255)
+  let payload = ''
+  if (dataUrl) {
+    const match = dataUrl.match(/^data:([^;,]+)?;base64,(.*)$/s)
+    if (!match) return null
+    mimeType = mimeType || match[1] || 'application/octet-stream'
+    payload = match[2]
+  } else if (base64) {
+    mimeType = mimeType || 'application/octet-stream'
+    payload = base64
+  } else {
+    return null
+  }
+  const buffer = Buffer.from(payload, 'base64')
+  const assetDir = resolve(process.env.IMAGE_GATEWAY_STUDIO_ASSETS_DIR || process.env.GPT_IMAGE_PLAYGROUND_ASSETS_DIR || process.env.ASSETS_DIR || DEFAULT_ASSET_DIR, taskId)
+  mkdirSync(assetDir, { recursive: true })
+  const filename = `${randomUUID()}${extensionForMime(mimeType)}`
+  const filePath = join(assetDir, filename)
+  writeFileSync(filePath, buffer)
+  return { path: filePath, mimeType, bytes: buffer.length }
+}
+
+function providerGroupIds(db, providerId) {
+  return db.prepare(`
+    SELECT group_id
+    FROM provider_group_members
+    WHERE provider_id = ?
+    ORDER BY group_id ASC
+  `).all(providerId).map((row) => row.group_id)
+}
+
+export function userGroupIds(db, userId) {
+  return db.prepare(`
+    SELECT group_id
+    FROM user_group_members
+    WHERE user_id = ?
+    ORDER BY group_id ASC
+  `).all(userId).map((row) => row.group_id)
+}
+
+export function getDefaultUserGroupId(db, userId) {
+  const row = db.prepare(`
+    SELECT group_id
+    FROM user_group_members
+    WHERE user_id = ? AND is_default = 1
+    ORDER BY group_id ASC
+    LIMIT 1
+  `).get(userId)
+  return row?.group_id || null
+}
+
+function publicUserWithGroups(db, row) {
+  const user = publicUser(row)
+  if (!user) return null
+  return {
+    ...user,
+    groupIds: userGroupIds(db, row.id),
+    defaultGroupId: getDefaultUserGroupId(db, row.id),
+  }
+}
+
+function normalizeIdList(value) {
+  return Array.isArray(value)
+    ? [...new Set(value.map((item) => String(item || '').trim()).filter(Boolean))]
+    : []
+}
+
+function validGroupIds(db, ids, { enabledOnly = false } = {}) {
+  const normalized = normalizeIdList(ids)
+  if (!normalized.length) return []
+  const placeholders = normalized.map(() => '?').join(',')
+  const rows = db.prepare(`
+    SELECT id
+    FROM provider_groups
+    WHERE id IN (${placeholders})
+    ${enabledOnly ? 'AND enabled = 1' : ''}
+  `).all(...normalized)
+  const valid = new Set(rows.map((row) => row.id))
+  return normalized.filter((id) => valid.has(id))
+}
+
+function replaceProviderGroups(db, providerId, groupIds) {
+  db.prepare('DELETE FROM provider_group_members WHERE provider_id = ?').run(providerId)
+  const validIds = validGroupIds(db, groupIds)
+  const insert = db.prepare('INSERT OR IGNORE INTO provider_group_members (provider_id, group_id) VALUES (?, ?)')
+  for (const groupId of validIds) insert.run(providerId, groupId)
+}
+
+export function setUserGroups(db, userId, groupIds, defaultGroupId = null) {
+  const user = getUserById(db, userId)
+  if (!user) {
+    const err = new Error('User not found')
+    err.status = 404
+    throw err
+  }
+  if (user.role === 'admin') {
+    const err = new Error('Owner/admin group assignment is implicit')
+    err.status = 400
+    throw err
+  }
+  const validIds = validGroupIds(db, groupIds)
+  const defaultId = defaultGroupId && validIds.includes(defaultGroupId) ? defaultGroupId : (validIds[0] || null)
+  db.prepare('DELETE FROM user_group_members WHERE user_id = ?').run(userId)
+  const insert = db.prepare('INSERT OR IGNORE INTO user_group_members (user_id, group_id, is_default) VALUES (?, ?, ?)')
+  for (const groupId of validIds) insert.run(userId, groupId, groupId === defaultId ? 1 : 0)
+  return publicUserWithGroups(db, getUserById(db, userId))
+}
+
+export function assignDefaultGroupsToUser(db, userId) {
+  const ids = getDefaultRegistrationGroupIds(db).filter((id) => isGroupEnabled(db, id))
+  if (!ids.length) return publicUserWithGroups(db, getUserById(db, userId))
+  return setUserGroups(db, userId, ids, ids[0])
+}
+
 export function hasAdmin(db) {
   const row = db.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'").get()
   return Number(row?.count || 0) > 0
 }
 
 export function listUsers(db) {
-  return db.prepare('SELECT * FROM users ORDER BY created_at DESC').all().map(publicUser)
+  return db.prepare('SELECT * FROM users ORDER BY created_at DESC').all().map((row) => publicUserWithGroups(db, row))
 }
 
 export function getUserById(db, id) {
@@ -413,6 +867,7 @@ export function createUser(db, input) {
     timestamp,
     timestamp,
   )
+  if (role === 'user') assignDefaultGroupsToUser(db, id)
   return getUserById(db, id)
 }
 
@@ -449,7 +904,7 @@ export function updateOrdinaryUser(db, id, input) {
     nowIso(),
     id,
   )
-  return publicUser(getUserById(db, id))
+  return publicUserWithGroups(db, getUserById(db, id))
 }
 
 export function listProviders(db, appSecret = process.env.APP_SECRET || '', options = {}) {
@@ -463,12 +918,48 @@ export function listProviders(db, appSecret = process.env.APP_SECRET || '', opti
   }
   return providers.map((provider) => ({
     ...provider,
+    groupIds: providerGroupIds(db, provider.id),
     keys: grouped.get(provider.id) || [],
   }))
 }
 
-export function getRoutingProviders(db, appSecret = process.env.APP_SECRET || '') {
-  return listProviders(db, appSecret, { includeSecrets: true })
+function providerHasUsableKey(provider) {
+  return (provider.keys || []).some((key) => key.enabled !== false)
+}
+
+export function getGatewayProfileHint(db, { groupId = null, allowMissing = false } = {}) {
+  const provider = listProviders(db)
+    .filter((item) => item.enabled !== false && providerHasUsableKey(item))
+    .filter((item) => !groupId || item.groupIds?.includes(groupId))
+    .sort((a, b) => {
+      const priority = Number(a.priority ?? 100) - Number(b.priority ?? 100)
+      if (priority !== 0) return priority
+      return String(a.id).localeCompare(String(b.id))
+    })
+    .find((item) => providerSupportsMode(item, 'images') || providerSupportsMode(item, 'responses'))
+
+  if (!provider) {
+    if (allowMissing) return null
+    return { model: 'gpt-image-2', timeout: 600, apiMode: 'images' }
+  }
+
+  const supportsResponses = providerSupportsMode(provider, 'responses')
+  const supportsImages = providerSupportsMode(provider, 'images')
+  const apiMode = supportsResponses && (provider.forceResponsesStream || !supportsImages)
+    ? 'responses'
+    : 'images'
+
+  return {
+    model: provider.model || 'gpt-image-2',
+    timeout: provider.timeout || 600,
+    apiMode,
+  }
+}
+
+export function getRoutingProviders(db, appSecret = process.env.APP_SECRET || '', options = {}) {
+  const providers = listProviders(db, appSecret, { includeSecrets: true })
+  if (!options.groupId) return providers
+  return providers.filter((provider) => provider.groupIds?.includes(options.groupId))
 }
 
 export function createProvider(db, input) {
@@ -477,9 +968,9 @@ export function createProvider(db, input) {
   db.prepare(`
     INSERT INTO providers (
       id, name, type, base_url, model, api_mode, priority, timeout, max_concurrent_requests,
-      force_responses_stream, responses_stream_partial_images, enabled, notes, created_at, updated_at
+      force_responses_stream, responses_stream_partial_images, append_size_to_prompt, enabled, notes, created_at, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     String(input.name || 'OpenAI Compatible').trim(),
@@ -492,11 +983,13 @@ export function createProvider(db, input) {
     normalizeNullablePositiveInt(input.maxConcurrentRequests),
     input.forceResponsesStream === true ? 1 : 0,
     clampInt(input.responsesStreamPartialImages, 0, 0, 3),
+    input.appendSizeToPrompt === true ? 1 : 0,
     input.enabled === false ? 0 : 1,
     String(input.notes || '').trim(),
     timestamp,
     timestamp,
   )
+  if (Array.isArray(input.groupIds)) replaceProviderGroups(db, id, input.groupIds)
   return listProviders(db).find((provider) => provider.id === id)
 }
 
@@ -508,7 +1001,7 @@ export function updateProvider(db, id, input) {
     UPDATE providers
     SET name = ?, type = ?, base_url = ?, model = ?, api_mode = ?, priority = ?, timeout = ?,
         max_concurrent_requests = ?, force_responses_stream = ?, responses_stream_partial_images = ?,
-        enabled = ?, notes = ?, updated_at = ?
+        append_size_to_prompt = ?, enabled = ?, notes = ?, updated_at = ?
     WHERE id = ?
   `).run(
     input.name == null ? current.name : String(input.name).trim(),
@@ -521,11 +1014,13 @@ export function updateProvider(db, id, input) {
     input.maxConcurrentRequests === undefined ? current.max_concurrent_requests : normalizeNullablePositiveInt(input.maxConcurrentRequests),
     input.forceResponsesStream == null ? current.force_responses_stream : input.forceResponsesStream === true ? 1 : 0,
     input.responsesStreamPartialImages == null ? current.responses_stream_partial_images : clampInt(input.responsesStreamPartialImages, current.responses_stream_partial_images || 0, 0, 3),
+    input.appendSizeToPrompt == null ? current.append_size_to_prompt : input.appendSizeToPrompt === true ? 1 : 0,
     input.enabled == null ? current.enabled : input.enabled === false ? 0 : 1,
     input.notes == null ? current.notes : String(input.notes).trim(),
     timestamp,
     id,
   )
+  if (Array.isArray(input.groupIds)) replaceProviderGroups(db, id, input.groupIds)
   return listProviders(db).find((provider) => provider.id === id)
 }
 
@@ -538,6 +1033,7 @@ export function createProviderKey(db, providerId, input, appSecret = process.env
   if (!provider) return null
   const secret = String(input.secret || input.apiKey || '').trim()
   if (!secret) throw new Error('API key is required')
+  assertCanWriteSecret(appSecret, 'provider keys')
 
   const timestamp = nowIso()
   const id = randomUUID()
@@ -566,6 +1062,7 @@ export function updateProviderKey(db, keyId, input, appSecret = process.env.APP_
   const secret = typeof input.secret === 'string' || typeof input.apiKey === 'string'
     ? String(input.secret || input.apiKey).trim()
     : null
+  if (secret) assertCanWriteSecret(appSecret, 'provider keys')
   const timestamp = nowIso()
   db.prepare(`
     UPDATE provider_keys
@@ -585,6 +1082,608 @@ export function updateProviderKey(db, keyId, input, appSecret = process.env.APP_
 
 export function deleteProviderKey(db, keyId) {
   return db.prepare('DELETE FROM provider_keys WHERE id = ?').run(keyId).changes > 0
+}
+
+export function createProviderKeysBatch(db, providerId, input, appSecret = process.env.APP_SECRET || '') {
+  const secrets = String(input.secrets || input.keys || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (!secrets.length) {
+    const err = new Error('At least one API key is required')
+    err.status = 400
+    throw err
+  }
+  return secrets.map((secret, index) => createProviderKey(db, providerId, {
+    name: `Key ${index + 1}`,
+    secret,
+    enabled: input.enabled !== false,
+    maxConcurrentRequests: input.maxConcurrentRequests,
+  }, appSecret)).filter(Boolean)
+}
+
+export function listGroups(db, { enabledOnly = false } = {}) {
+  return db.prepare(`
+    SELECT *
+    FROM provider_groups
+    ${enabledOnly ? 'WHERE enabled = 1' : ''}
+    ORDER BY name ASC, created_at ASC
+  `).all().map(rowToGroup)
+}
+
+export function getGroup(db, groupId) {
+  const row = db.prepare('SELECT * FROM provider_groups WHERE id = ?').get(groupId)
+  return row ? rowToGroup(row) : null
+}
+
+export function isGroupEnabled(db, groupId) {
+  const row = db.prepare('SELECT enabled FROM provider_groups WHERE id = ?').get(groupId)
+  return Boolean(row?.enabled)
+}
+
+export function createGroup(db, input) {
+  const timestamp = nowIso()
+  const id = randomUUID()
+  db.prepare(`
+    INSERT INTO provider_groups (id, name, description, enabled, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    String(input.name || 'New group').trim(),
+    String(input.description || '').trim(),
+    input.enabled === false ? 0 : 1,
+    timestamp,
+    timestamp,
+  )
+  return getGroup(db, id)
+}
+
+export function updateGroup(db, groupId, input) {
+  const current = db.prepare('SELECT * FROM provider_groups WHERE id = ?').get(groupId)
+  if (!current) return null
+  db.prepare(`
+    UPDATE provider_groups
+    SET name = ?, description = ?, enabled = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    input.name == null ? current.name : String(input.name).trim(),
+    input.description == null ? current.description : String(input.description).trim(),
+    input.enabled == null ? current.enabled : input.enabled === false ? 0 : 1,
+    nowIso(),
+    groupId,
+  )
+  return getGroup(db, groupId)
+}
+
+export function deleteGroup(db, groupId) {
+  return db.prepare('DELETE FROM provider_groups WHERE id = ?').run(groupId).changes > 0
+}
+
+export function getDefaultRegistrationGroupIds(db) {
+  const row = db.prepare("SELECT value FROM managed_settings WHERE key = 'default_user_group_ids_json'").get()
+  if (!row?.value) return []
+  try {
+    return normalizeIdList(JSON.parse(row.value))
+  } catch {
+    return []
+  }
+}
+
+export function setDefaultRegistrationGroupIds(db, groupIds) {
+  const validIds = validGroupIds(db, groupIds)
+  db.prepare(`
+    INSERT INTO managed_settings (key, value, updated_at)
+    VALUES ('default_user_group_ids_json', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(JSON.stringify(validIds), nowIso())
+  return validIds
+}
+
+export function listAllowedGroupsForUser(db, user) {
+  if (!user) return []
+  const withGatewayProfile = (group) => {
+    const gatewayProfile = getGatewayProfileHint(db, { groupId: group.id, allowMissing: true })
+    return gatewayProfile
+      ? { ...group, gatewayProfile }
+      : group
+  }
+  if (user.role === 'admin') return listGroups(db, { enabledOnly: true }).map(withGatewayProfile)
+  const rows = db.prepare(`
+    SELECT provider_groups.*
+    FROM user_group_members
+    JOIN provider_groups ON provider_groups.id = user_group_members.group_id
+    WHERE user_group_members.user_id = ? AND provider_groups.enabled = 1
+    ORDER BY provider_groups.name ASC, provider_groups.created_at ASC
+  `).all(user.id)
+  return rows.map(rowToGroup).map(withGatewayProfile)
+}
+
+export function resolveGatewayGroupForUser(db, user, requestedGroupId) {
+  const groupsExist = db.prepare('SELECT COUNT(*) AS count FROM provider_groups WHERE enabled = 1').get()
+  if (Number(groupsExist?.count || 0) <= 0) return null
+
+  const requested = String(requestedGroupId || '').trim()
+  if (user.role === 'admin') {
+    if (requested) {
+      if (!isGroupEnabled(db, requested)) {
+        const err = new Error('Gateway group is not available')
+        err.status = 403
+        throw err
+      }
+      return requested
+    }
+    return null
+  }
+
+  const allowedIds = userGroupIds(db, user.id).filter((id) => isGroupEnabled(db, id))
+  if (!allowedIds.length) {
+    const err = new Error('No gateway group is assigned to this user')
+    err.status = 403
+    throw err
+  }
+  if (requested) {
+    if (!allowedIds.includes(requested)) {
+      const err = new Error('Gateway group is not assigned to this user')
+      err.status = 403
+      throw err
+    }
+    return requested
+  }
+  const defaultId = getDefaultUserGroupId(db, user.id)
+  if (defaultId && allowedIds.includes(defaultId)) return defaultId
+  return allowedIds[0] || null
+}
+
+export function listTemplates(db, user = null, { includeDisabled = false, scope = null } = {}) {
+  const clauses = []
+  const params = []
+  if (!includeDisabled) clauses.push('enabled = 1')
+  if (scope === 'shared') clauses.push("scope = 'shared'")
+  else if (scope === 'user') {
+    clauses.push("scope = 'user'")
+    clauses.push('owner_user_id = ?')
+    params.push(user?.id || '')
+  } else if (user?.id) {
+    clauses.push("(scope = 'shared' OR (scope = 'user' AND owner_user_id = ?))")
+    params.push(user.id)
+  } else {
+    clauses.push("scope = 'shared'")
+  }
+  return db.prepare(`
+    SELECT *
+    FROM prompt_templates
+    ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
+    ORDER BY scope ASC, name ASC, created_at ASC
+  `).all(...params).map(rowToTemplate)
+}
+
+export function createTemplate(db, input, user = null, forcedScope = null) {
+  const scope = forcedScope || (input.scope === 'shared' ? 'shared' : 'user')
+  const ownerUserId = scope === 'user' ? user?.id : null
+  if (scope === 'user' && !ownerUserId) {
+    const err = new Error('Template owner is required')
+    err.status = 400
+    throw err
+  }
+  const timestamp = nowIso()
+  const id = randomUUID()
+  db.prepare(`
+    INSERT INTO prompt_templates (id, scope, owner_user_id, name, body, enabled, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    scope,
+    ownerUserId,
+    String(input.name || 'New template').trim(),
+    String(input.body || '').trim(),
+    input.enabled === false ? 0 : 1,
+    timestamp,
+    timestamp,
+  )
+  return rowToTemplate(db.prepare('SELECT * FROM prompt_templates WHERE id = ?').get(id))
+}
+
+export function updateTemplate(db, templateId, input, user = null, { admin = false, scope = null } = {}) {
+  const current = db.prepare('SELECT * FROM prompt_templates WHERE id = ?').get(templateId)
+  if (!current) return null
+  if (scope && current.scope !== scope) return null
+  if (!admin && (current.scope !== 'user' || current.owner_user_id !== user?.id)) {
+    const err = new Error('Template not found')
+    err.status = 404
+    throw err
+  }
+  db.prepare(`
+    UPDATE prompt_templates
+    SET name = ?, body = ?, enabled = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    input.name == null ? current.name : String(input.name).trim(),
+    input.body == null ? current.body : String(input.body).trim(),
+    input.enabled == null ? current.enabled : input.enabled === false ? 0 : 1,
+    nowIso(),
+    templateId,
+  )
+  return rowToTemplate(db.prepare('SELECT * FROM prompt_templates WHERE id = ?').get(templateId))
+}
+
+export function deleteTemplate(db, templateId, user = null, { admin = false, scope = null } = {}) {
+  const current = db.prepare('SELECT * FROM prompt_templates WHERE id = ?').get(templateId)
+  if (!current) return false
+  if (scope && current.scope !== scope) return false
+  if (!admin && (current.scope !== 'user' || current.owner_user_id !== user?.id)) return false
+  return db.prepare('DELETE FROM prompt_templates WHERE id = ?').run(templateId).changes > 0
+}
+
+function replaceGenerationAssets(db, taskId, assets = []) {
+  if (!Array.isArray(assets)) return
+  db.prepare('DELETE FROM generation_assets WHERE task_id = ?').run(taskId)
+  const timestamp = nowIso()
+  const insert = db.prepare(`
+    INSERT INTO generation_assets (
+      id, task_id, kind, storage_kind, path, url, mime_type, bytes, width, height,
+      metadata_json, created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+  for (const asset of assets) {
+    if (!asset || typeof asset !== 'object') continue
+    const storedFile = writeInlineAssetFile(taskId, asset)
+    const url = cleanNullableString(asset.url || asset.rawUrl || (!storedFile ? asset.dataUrl : null), 500_000)
+    const requestedStorageKind = cleanString(asset.storageKind || (url ? 'url' : 'metadata'), 'metadata', 64)
+    const storageKind = storedFile ? 'file' : (requestedStorageKind === 'file' ? 'metadata' : requestedStorageKind)
+    insert.run(
+      cleanString(asset.id || randomUUID(), randomUUID(), 128),
+      taskId,
+      normalizeAssetKind(asset.kind),
+      storageKind,
+      storedFile?.path || null,
+      url,
+      storedFile?.mimeType || cleanString(asset.mimeType || asset.mime || '', '', 255),
+      storedFile?.bytes || Math.max(0, Number(asset.bytes || 0)),
+      normalizeNullableInt(asset.width),
+      normalizeNullableInt(asset.height),
+      jsonText(safeAssetMetadata(asset.metadata)),
+      timestamp,
+      timestamp,
+    )
+  }
+}
+
+export function listGenerationAssets(db, taskId) {
+  return db.prepare(`
+    SELECT *
+    FROM generation_assets
+    WHERE task_id = ?
+    ORDER BY created_at ASC, id ASC
+  `).all(taskId).map(rowToGenerationAsset)
+}
+
+export function getGenerationTask(db, taskId, { userId = null, includeDeleted = false } = {}) {
+  const clauses = ['id = ?']
+  const params = [taskId]
+  if (userId) {
+    clauses.push('user_id = ?')
+    params.push(userId)
+  }
+  if (!includeDeleted) clauses.push('deleted = 0')
+  const row = db.prepare(`
+    SELECT *
+    FROM generation_tasks
+    WHERE ${clauses.join(' AND ')}
+  `).get(...params)
+  return row ? rowToGenerationTask(row, listGenerationAssets(db, row.id)) : null
+}
+
+export function listGenerationTasks(db, filters = {}) {
+  const clauses = []
+  const params = []
+  if (!filters.includeDeleted) clauses.push('generation_tasks.deleted = 0')
+  if (filters.userId) {
+    clauses.push('generation_tasks.user_id = ?')
+    params.push(filters.userId)
+  }
+  if (filters.status) {
+    clauses.push('generation_tasks.status = ?')
+    params.push(normalizeTaskStatus(filters.status, filters.status))
+  }
+  if (filters.groupId) {
+    clauses.push('generation_tasks.group_id = ?')
+    params.push(filters.groupId)
+  }
+  if (filters.templateId) {
+    clauses.push('generation_tasks.template_id = ?')
+    params.push(filters.templateId)
+  }
+  if (filters.createdFrom) {
+    clauses.push('generation_tasks.created_at >= ?')
+    params.push(filters.createdFrom)
+  }
+  if (filters.createdTo) {
+    clauses.push('generation_tasks.created_at <= ?')
+    params.push(filters.createdTo)
+  }
+  const limit = clampInt(filters.limit, 100, 1, 500)
+  const rows = db.prepare(`
+    SELECT generation_tasks.*, users.email AS user_email
+    FROM generation_tasks
+    LEFT JOIN users ON users.id = generation_tasks.user_id
+    ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
+    ORDER BY generation_tasks.updated_at DESC, generation_tasks.created_at DESC
+    LIMIT ?
+  `).all(...params, limit)
+  return rows.map((row) => ({
+    ...rowToGenerationTask(row, listGenerationAssets(db, row.id)),
+    userEmail: row.user_email || null,
+  }))
+}
+
+export function createGenerationTask(db, user, input = {}) {
+  if (!user?.id) {
+    const err = new Error('Task owner is required')
+    err.status = 400
+    throw err
+  }
+  const timestamp = nowIso()
+  const id = randomUUID()
+  const status = normalizeTaskStatus(input.status, 'running')
+  const rawPrompt = cleanString(input.rawPrompt ?? input.raw_prompt ?? input.prompt, '', 100_000)
+  const submittedPrompt = cleanString(input.submittedPrompt ?? input.submitted_prompt ?? input.prompt ?? rawPrompt, rawPrompt, 100_000)
+  db.prepare(`
+    INSERT INTO generation_tasks (
+      id, user_id, status, raw_prompt, submitted_prompt, params_json,
+      provider_id, provider_name, profile_id, profile_name, group_id, group_name,
+      template_id, template_name, gateway_job_id, error, metadata_json, favorite, deleted,
+      created_at, updated_at, finished_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+  `).run(
+    id,
+    user.id,
+    status,
+    rawPrompt,
+    submittedPrompt,
+    jsonText(input.params || {}),
+    cleanNullableString(input.providerId ?? input.provider_id, 255),
+    cleanString(input.providerName ?? input.provider_name, '', 255),
+    cleanNullableString(input.profileId ?? input.profile_id ?? input.apiProfileId, 255),
+    cleanString(input.profileName ?? input.profile_name ?? input.apiProfileName, '', 255),
+    cleanNullableString(input.groupId ?? input.group_id ?? input.gatewayGroupId, 255),
+    cleanString(input.groupName ?? input.group_name ?? input.gatewayGroupName, '', 255),
+    cleanNullableString(input.templateId ?? input.template_id ?? input.promptTemplateId, 255),
+    cleanString(input.templateName ?? input.template_name ?? input.promptTemplateName, '', 255),
+    cleanNullableString(input.gatewayJobId ?? input.gateway_job_id, 255),
+    cleanString(input.error, '', 4000),
+    generationTaskMetadata(input),
+    input.favorite || input.isFavorite ? 1 : 0,
+    timestamp,
+    timestamp,
+    input.finishedAt ?? input.finished_at ?? (['succeeded', 'failed', 'cancelled', 'expired', 'done', 'error'].includes(status) ? timestamp : null),
+  )
+  replaceGenerationAssets(db, id, input.assets)
+  return getGenerationTask(db, id, { userId: user.id })
+}
+
+export function updateGenerationTask(db, taskId, user, input = {}, { admin = false } = {}) {
+  const current = db.prepare('SELECT * FROM generation_tasks WHERE id = ?').get(taskId)
+  if (!current || current.deleted) return null
+  if (!admin && current.user_id !== user?.id) {
+    const err = new Error('Task not found')
+    err.status = 404
+    throw err
+  }
+  const status = input.status == null ? current.status : normalizeTaskStatus(input.status, current.status)
+  const timestamp = nowIso()
+  const finishedAt = input.finishedAt !== undefined || input.finished_at !== undefined
+    ? input.finishedAt ?? input.finished_at
+    : current.finished_at || (['succeeded', 'failed', 'cancelled', 'expired', 'done', 'error'].includes(status) ? timestamp : null)
+  db.prepare(`
+    UPDATE generation_tasks
+    SET status = ?,
+        raw_prompt = ?,
+        submitted_prompt = ?,
+        params_json = ?,
+        provider_id = ?,
+        provider_name = ?,
+        profile_id = ?,
+        profile_name = ?,
+        group_id = ?,
+        group_name = ?,
+        template_id = ?,
+        template_name = ?,
+        gateway_job_id = ?,
+        error = ?,
+        metadata_json = ?,
+        favorite = ?,
+        updated_at = ?,
+        finished_at = ?
+    WHERE id = ?
+  `).run(
+    status,
+    input.rawPrompt == null && input.raw_prompt == null ? current.raw_prompt : cleanString(input.rawPrompt ?? input.raw_prompt, current.raw_prompt, 100_000),
+    input.submittedPrompt == null && input.submitted_prompt == null && input.prompt == null ? current.submitted_prompt : cleanString(input.submittedPrompt ?? input.submitted_prompt ?? input.prompt, current.submitted_prompt, 100_000),
+    input.params == null ? current.params_json : jsonText(input.params || {}),
+    input.providerId === undefined && input.provider_id === undefined ? current.provider_id : cleanNullableString(input.providerId ?? input.provider_id, 255),
+    input.providerName === undefined && input.provider_name === undefined ? current.provider_name : cleanString(input.providerName ?? input.provider_name, '', 255),
+    input.profileId === undefined && input.profile_id === undefined && input.apiProfileId === undefined ? current.profile_id : cleanNullableString(input.profileId ?? input.profile_id ?? input.apiProfileId, 255),
+    input.profileName === undefined && input.profile_name === undefined && input.apiProfileName === undefined ? current.profile_name : cleanString(input.profileName ?? input.profile_name ?? input.apiProfileName, '', 255),
+    input.groupId === undefined && input.group_id === undefined && input.gatewayGroupId === undefined ? current.group_id : cleanNullableString(input.groupId ?? input.group_id ?? input.gatewayGroupId, 255),
+    input.groupName === undefined && input.group_name === undefined && input.gatewayGroupName === undefined ? current.group_name : cleanString(input.groupName ?? input.group_name ?? input.gatewayGroupName, '', 255),
+    input.templateId === undefined && input.template_id === undefined && input.promptTemplateId === undefined ? current.template_id : cleanNullableString(input.templateId ?? input.template_id ?? input.promptTemplateId, 255),
+    input.templateName === undefined && input.template_name === undefined && input.promptTemplateName === undefined ? current.template_name : cleanString(input.templateName ?? input.template_name ?? input.promptTemplateName, '', 255),
+    input.gatewayJobId === undefined && input.gateway_job_id === undefined ? current.gateway_job_id : cleanNullableString(input.gatewayJobId ?? input.gateway_job_id, 255),
+    input.error == null ? current.error : cleanString(input.error, '', 4000),
+    generationTaskMetadata(input, current.metadata_json),
+    input.favorite == null && input.isFavorite == null ? current.favorite : input.favorite || input.isFavorite ? 1 : 0,
+    timestamp,
+    finishedAt,
+    taskId,
+  )
+  if (Array.isArray(input.assets)) replaceGenerationAssets(db, taskId, input.assets)
+  return getGenerationTask(db, taskId, { userId: admin ? null : user?.id, includeDeleted: admin })
+}
+
+export function softDeleteGenerationTask(db, taskId, user = null, { admin = false } = {}) {
+  const current = db.prepare('SELECT * FROM generation_tasks WHERE id = ? AND deleted = 0').get(taskId)
+  if (!current) return false
+  if (!admin && current.user_id !== user?.id) return false
+  return db.prepare(`
+    UPDATE generation_tasks
+    SET deleted = 1, updated_at = ?
+    WHERE id = ?
+  `).run(nowIso(), taskId).changes > 0
+}
+
+export function getManagedStorageSummary(db) {
+  const taskStatusRows = db.prepare(`
+    SELECT status, COUNT(*) AS count
+    FROM generation_tasks
+    WHERE deleted = 0
+    GROUP BY status
+    ORDER BY count DESC, status ASC
+  `).all().map((row) => ({ status: row.status, count: Number(row.count || 0) }))
+  const userRows = db.prepare(`
+    SELECT generation_tasks.user_id AS userId, users.email AS email, COUNT(*) AS tasks
+    FROM generation_tasks
+    LEFT JOIN users ON users.id = generation_tasks.user_id
+    WHERE generation_tasks.deleted = 0
+    GROUP BY generation_tasks.user_id
+    ORDER BY tasks DESC
+    LIMIT 50
+  `).all().map((row) => ({ userId: row.userId, email: row.email || null, tasks: Number(row.tasks || 0) }))
+  const assetKindRows = db.prepare(`
+    SELECT kind, COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes
+    FROM generation_assets
+    JOIN generation_tasks ON generation_tasks.id = generation_assets.task_id
+    WHERE generation_tasks.deleted = 0
+    GROUP BY kind
+    ORDER BY bytes DESC, count DESC
+  `).all().map((row) => ({ kind: row.kind, count: Number(row.count || 0), bytes: Number(row.bytes || 0) }))
+  const totals = db.prepare(`
+    SELECT
+      COUNT(DISTINCT generation_tasks.id) AS tasks,
+      COUNT(generation_assets.id) AS assets,
+      COALESCE(SUM(generation_assets.bytes), 0) AS bytes
+    FROM generation_tasks
+    LEFT JOIN generation_assets ON generation_assets.task_id = generation_tasks.id
+    WHERE generation_tasks.deleted = 0
+  `).get()
+  return {
+    totals: {
+      tasks: Number(totals?.tasks || 0),
+      assets: Number(totals?.assets || 0),
+      bytes: Number(totals?.bytes || 0),
+    },
+    byStatus: taskStatusRows,
+    byUser: userRows,
+    byKind: assetKindRows,
+  }
+}
+
+export function listAnnouncements(db, { admin = false, userId = null } = {}) {
+  const now = nowIso()
+  const rows = admin
+    ? db.prepare(`
+      SELECT announcements.*, announcement_reads.read_at, announcement_reads.dismissed_at
+      FROM announcements
+      LEFT JOIN announcement_reads
+        ON announcement_reads.announcement_id = announcements.id
+        AND announcement_reads.user_id = ?
+      ORDER BY announcements.created_at DESC
+    `).all(userId || '')
+    : db.prepare(`
+      SELECT announcements.*, announcement_reads.read_at, announcement_reads.dismissed_at
+      FROM announcements
+      LEFT JOIN announcement_reads
+        ON announcement_reads.announcement_id = announcements.id
+        AND announcement_reads.user_id = ?
+      WHERE announcements.enabled = 1
+        AND (announcements.starts_at IS NULL OR announcements.starts_at <= ?)
+        AND (announcements.ends_at IS NULL OR announcements.ends_at > ?)
+        AND announcement_reads.dismissed_at IS NULL
+      ORDER BY announcements.created_at DESC
+    `).all(userId || '', now, now)
+  return rows.map((row) => rowToAnnouncement(row))
+}
+
+export function createAnnouncement(db, input = {}, actorUserId = null) {
+  const title = cleanString(input.title, '', 500).trim()
+  if (!title) {
+    const err = new Error('Announcement title is required')
+    err.status = 400
+    throw err
+  }
+  const timestamp = nowIso()
+  const id = randomUUID()
+  db.prepare(`
+    INSERT INTO announcements (
+      id, title, body, level, enabled, starts_at, ends_at, created_by, created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    title,
+    cleanString(input.body, '', 20_000),
+    normalizeAnnouncementLevel(input.level),
+    input.enabled === false ? 0 : 1,
+    cleanNullableString(input.startsAt ?? input.starts_at, 64),
+    cleanNullableString(input.endsAt ?? input.ends_at, 64),
+    actorUserId || null,
+    timestamp,
+    timestamp,
+  )
+  return rowToAnnouncement(db.prepare('SELECT * FROM announcements WHERE id = ?').get(id))
+}
+
+export function updateAnnouncement(db, announcementId, input = {}) {
+  const current = db.prepare('SELECT * FROM announcements WHERE id = ?').get(announcementId)
+  if (!current) return null
+  db.prepare(`
+    UPDATE announcements
+    SET title = ?,
+        body = ?,
+        level = ?,
+        enabled = ?,
+        starts_at = ?,
+        ends_at = ?,
+        updated_at = ?
+    WHERE id = ?
+  `).run(
+    input.title == null ? current.title : cleanString(input.title, current.title, 500).trim(),
+    input.body == null ? current.body : cleanString(input.body, current.body, 20_000),
+    input.level == null ? current.level : normalizeAnnouncementLevel(input.level),
+    input.enabled == null ? current.enabled : input.enabled === false ? 0 : 1,
+    input.startsAt === undefined && input.starts_at === undefined ? current.starts_at : cleanNullableString(input.startsAt ?? input.starts_at, 64),
+    input.endsAt === undefined && input.ends_at === undefined ? current.ends_at : cleanNullableString(input.endsAt ?? input.ends_at, 64),
+    nowIso(),
+    announcementId,
+  )
+  return rowToAnnouncement(db.prepare('SELECT * FROM announcements WHERE id = ?').get(announcementId))
+}
+
+export function deleteAnnouncement(db, announcementId) {
+  return db.prepare('DELETE FROM announcements WHERE id = ?').run(announcementId).changes > 0
+}
+
+export function dismissAnnouncement(db, announcementId, userId) {
+  const announcement = db.prepare('SELECT id FROM announcements WHERE id = ?').get(announcementId)
+  if (!announcement) return null
+  const timestamp = nowIso()
+  db.prepare(`
+    INSERT INTO announcement_reads (announcement_id, user_id, read_at, dismissed_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(announcement_id, user_id) DO UPDATE SET
+      read_at = COALESCE(announcement_reads.read_at, excluded.read_at),
+      dismissed_at = excluded.dismissed_at
+  `).run(announcementId, userId, timestamp, timestamp)
+  const row = db.prepare(`
+    SELECT announcements.*, announcement_reads.read_at, announcement_reads.dismissed_at
+    FROM announcements
+    LEFT JOIN announcement_reads
+      ON announcement_reads.announcement_id = announcements.id
+      AND announcement_reads.user_id = ?
+    WHERE announcements.id = ?
+  `).get(userId, announcementId)
+  return row ? rowToAnnouncement(row) : null
 }
 
 export function getGatewayQueueSettings(db) {
@@ -699,7 +1798,7 @@ export function markGatewayJobQueued(db, jobId, error = '') {
         error = ?,
         updated_at = ?
     WHERE id = ?
-  `).run(String(error || '').slice(0, 1000), nowIso(), jobId)
+  `).run(sanitizePersistedError(error).slice(0, 1000), nowIso(), jobId)
 }
 
 export function finishGatewayJob(db, jobId, input) {
@@ -721,7 +1820,7 @@ export function finishGatewayJob(db, jobId, input) {
   `).run(
     status,
     input.httpStatus ?? null,
-    String(input.error || '').slice(0, 1000),
+    sanitizePersistedError(input.error, { httpStatus: input.httpStatus }).slice(0, 1000),
     nowIso(),
     nowIso(),
     jobId,

@@ -1,31 +1,48 @@
-import { useCallback, useEffect, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react'
 import { initStore } from './store'
-import { useStore } from './store'
+import { loadManagedServerTasks, useStore } from './store'
 import { buildSettingsFromUrlParams, clearUrlSettingParams, hasUrlSettingParams } from './lib/urlSettings'
 import { useDockerApiUrlMigrationNotice } from './hooks/useDockerApiUrlMigrationNotice'
-import { adminApi, adminApiUrl, type AuthMeResponse, type ManagedUser } from './lib/adminApi'
-import { buildManagedGatewaySettings } from './lib/managedGatewayProfile'
+import { adminApi, adminApiUrl, type AuthMeResponse, type ManagedAnnouncement } from './lib/adminApi'
+import { buildManagedGatewaySettings, resolveManagedGatewayProfileHint } from './lib/managedGatewayProfile'
+import { normalizeManagedGatewayGroups, normalizeManagedPromptTemplates } from './lib/apiProfiles'
+import { isManagedHealthPayload, isManagedPublicModeExpected } from './lib/managedPublicMode'
 import Header from './components/Header'
 import SearchBar from './components/SearchBar'
 import TaskGrid from './components/TaskGrid'
 import InputBar from './components/InputBar'
-import DetailModal from './components/DetailModal'
-import Lightbox from './components/Lightbox'
-import SettingsModal from './components/SettingsModal'
-import ConfirmDialog from './components/ConfirmDialog'
 import Toast from './components/Toast'
-import MaskEditorModal from './components/MaskEditorModal'
 import ImageContextMenu from './components/ImageContextMenu'
-import SupportPromptModal from './components/SupportPromptModal'
-import AdminPanel from './components/AdminPanel'
+
+const AdminPanel = lazy(() => import('./components/AdminPanel'))
+const DetailModal = lazy(() => import('./components/DetailModal'))
+const Lightbox = lazy(() => import('./components/Lightbox'))
+const SettingsModal = lazy(() => import('./components/SettingsModal'))
+const ConfirmDialog = lazy(() => import('./components/ConfirmDialog'))
+const MaskEditorModal = lazy(() => import('./components/MaskEditorModal'))
+const SupportPromptModal = lazy(() => import('./components/SupportPromptModal'))
 
 type ManagedAuthState =
   | { status: 'loading', auth: null, error: null }
   | { status: 'static', auth: null, error: string }
+  | { status: 'unavailable', auth: null, error: string }
   | { status: 'ready', auth: AuthMeResponse, error: null }
 
 function isAdminPath() {
   return window.location.pathname.replace(/\/+$/, '') === '/admin'
+}
+
+async function isManagedBackendHealthAvailable(): Promise<boolean> {
+  try {
+    const response = await fetch(adminApiUrl('/api/health'), {
+      credentials: 'include',
+      cache: 'no-store',
+    })
+    if (!response.ok) return false
+    return isManagedHealthPayload(await response.json())
+  } catch {
+    return false
+  }
 }
 
 export default function App() {
@@ -69,27 +86,49 @@ export default function App() {
 
 function PlaygroundShell(props: { managedAuth?: AuthMeResponse | null, onManagedAuthChange?: () => void }) {
   const hideApiSettings = Boolean(props.managedAuth?.user)
+  const showToast = useStore((s) => s.showToast)
+  const [logoutBusy, setLogoutBusy] = useState(false)
+  const detailTaskId = useStore((s) => s.detailTaskId)
+  const lightboxImageId = useStore((s) => s.lightboxImageId)
+  const showSettings = useStore((s) => s.showSettings)
+  const confirmDialog = useStore((s) => s.confirmDialog)
+  const maskEditorImageId = useStore((s) => s.maskEditorImageId)
+  const supportPromptOpen = useStore((s) => s.supportPromptOpen)
+
+  const logout = useCallback(async () => {
+    setLogoutBusy(true)
+    try {
+      await adminApi.logout()
+      props.onManagedAuthChange?.()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setLogoutBusy(false)
+    }
+  }, [props, showToast])
 
   return (
     <>
-      <Header />
+      <Header managedUser={props.managedAuth?.user ?? null} onManagedLogout={props.managedAuth?.user ? logout : undefined} logoutBusy={logoutBusy} />
       <main data-home-main data-drag-select-surface className="pb-48">
         <div className="safe-area-x max-w-7xl mx-auto">
           {props.managedAuth?.user && (
-            <ManagedSessionBanner auth={props.managedAuth} onAuthChange={props.onManagedAuthChange} />
+            <AnnouncementStrip />
           )}
           <SearchBar />
           <TaskGrid />
         </div>
       </main>
       <InputBar />
-      <DetailModal />
-      <Lightbox />
-      <SettingsModal hideApiSettings={hideApiSettings} />
-      <ConfirmDialog />
-      <SupportPromptModal />
+      <Suspense fallback={null}>
+        {detailTaskId && <DetailModal />}
+        {lightboxImageId && <Lightbox />}
+        {showSettings && <SettingsModal hideApiSettings={hideApiSettings} />}
+        {confirmDialog && <ConfirmDialog />}
+        {supportPromptOpen && <SupportPromptModal />}
+        {maskEditorImageId && <MaskEditorModal />}
+      </Suspense>
       <Toast />
-      <MaskEditorModal />
       <ImageContextMenu />
     </>
   )
@@ -100,6 +139,7 @@ function ManagedRoot() {
   const setSettings = useStore((s) => s.setSettings)
   const showToast = useStore((s) => s.showToast)
   const [state, setState] = useState<ManagedAuthState>({ status: 'loading', auth: null, error: null })
+  const managedPublicMode = isManagedPublicModeExpected()
 
   const refreshAuth = useCallback(async () => {
     setState((current) => current.status === 'ready' ? current : { status: 'loading', auth: null, error: null })
@@ -107,9 +147,13 @@ function ManagedRoot() {
       const auth = await adminApi.me()
       setState({ status: 'ready', auth, error: null })
     } catch (err) {
-      setState({ status: 'static', auth: null, error: err instanceof Error ? err.message : String(err) })
+      const error = err instanceof Error ? err.message : String(err)
+      const healthIndicatesManaged = managedPublicMode ? false : await isManagedBackendHealthAvailable()
+      setState(managedPublicMode || healthIndicatesManaged
+        ? { status: 'unavailable', auth: null, error }
+        : { status: 'static', auth: null, error })
     }
-  }, [])
+  }, [managedPublicMode])
 
   useEffect(() => {
     void refreshAuth()
@@ -117,15 +161,56 @@ function ManagedRoot() {
 
   useEffect(() => {
     if (state.status !== 'ready' || !state.auth.user) return
-    const result = buildManagedGatewaySettings(settings, state.auth.gatewayProfile)
-    if (result.changed) {
-      setSettings(result.settings)
+    const gatewayGroups = normalizeManagedGatewayGroups(state.auth.gatewayGroups)
+    const promptTemplates = normalizeManagedPromptTemplates(state.auth.promptTemplates)
+    const defaultGatewayGroupId = state.auth.defaultGatewayGroupId && gatewayGroups.some((group) => group.id === state.auth.defaultGatewayGroupId)
+      ? state.auth.defaultGatewayGroupId
+      : ''
+    const selectedGroup = settings.selectedManagedGatewayGroupId && gatewayGroups.some((group) => group.id === settings.selectedManagedGatewayGroupId)
+      ? settings.selectedManagedGatewayGroupId
+      : defaultGatewayGroupId || gatewayGroups[0]?.id || ''
+    const selectedGatewayProfile = resolveManagedGatewayProfileHint(state.auth, selectedGroup)
+    const result = buildManagedGatewaySettings(settings, selectedGatewayProfile)
+    const selectedTemplate = settings.selectedPromptTemplateId && promptTemplates.some((template) => template.id === settings.selectedPromptTemplateId)
+      ? settings.selectedPromptTemplateId
+      : ''
+    const nextSettings = {
+      ...result.settings,
+      managedGatewayGroups: gatewayGroups,
+      selectedManagedGatewayGroupId: selectedGroup,
+      managedPromptTemplates: promptTemplates,
+      selectedPromptTemplateId: selectedTemplate,
+    }
+    if (
+      result.changed ||
+      JSON.stringify(settings.managedGatewayGroups ?? []) !== JSON.stringify(gatewayGroups) ||
+      JSON.stringify(settings.managedPromptTemplates ?? []) !== JSON.stringify(promptTemplates) ||
+      settings.selectedManagedGatewayGroupId !== selectedGroup ||
+      settings.selectedPromptTemplateId !== selectedTemplate
+    ) {
+      setSettings(nextSettings)
       showToast('生成服务已准备好', 'success')
     }
   }, [settings, setSettings, showToast, state])
 
+  useEffect(() => {
+    if (state.status !== 'ready' || !state.auth.user) return
+    void loadManagedServerTasks()
+  }, [state])
+
   if (state.status === 'loading') {
-    return <FullPageStatus title="正在连接托管后端" description="如果当前是纯静态部署，连接失败后会自动回到浏览器本地 API 配置模式。" />
+    return (
+      <FullPageStatus
+        title="正在连接托管后端"
+        description={managedPublicMode
+          ? '此部署已标记为托管公共模式。连接成功后会进入登录或初始化流程。'
+          : '如果当前是纯静态部署，连接失败后会自动回到浏览器本地 API 配置模式。'}
+      />
+    )
+  }
+
+  if (state.status === 'unavailable') {
+    return <ManagedServiceUnavailable error={state.error} onRetry={refreshAuth} />
   }
 
   if (state.status === 'static') {
@@ -155,11 +240,126 @@ function ManagedRoot() {
   return <PlaygroundShell managedAuth={state.auth} onManagedAuthChange={refreshAuth} />
 }
 
+function ManagedServiceUnavailable(props: { error: string, onRetry: () => void }) {
+  return (
+    <ManagedGateShell>
+      <StatusCard
+        title="团队生成服务暂时不可用"
+        description="此页面已配置为托管公共模式，但无法连接登录服务。为避免误导成员填写个人 API Key，这里不会切换到个人静态模式。"
+        action={(
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-amber-200/80 bg-amber-50/80 px-4 py-3 text-xs leading-relaxed text-amber-900 dark:border-amber-400/20 dark:bg-amber-400/10 dark:text-amber-100">
+              <div className="font-bold">管理员诊断</div>
+              <ul className="mt-2 list-disc space-y-1 pl-4">
+                <li>确认 Node 托管服务正在运行，并且页面与 <code>/api/*</code> 位于同一个 origin。</li>
+                <li>检查 <code>PUBLIC_BASE_URL</code>、反向代理转发和 session cookie 设置。</li>
+                <li>本地 HTTP 评估时使用 <code>PUBLIC_BASE_URL=http://localhost:8787</code> 和 <code>COOKIE_SECURE=false</code>。</li>
+              </ul>
+              <div className="mt-3 break-words font-mono text-[11px] opacity-80">/api/auth/me: {props.error || 'request failed'}</div>
+            </div>
+            <div className="flex flex-wrap gap-3">
+              <PrimaryButton type="button" onClick={() => void props.onRetry()}>
+                重试连接
+              </PrimaryButton>
+              <PrimaryLink href="/admin">打开管理员诊断</PrimaryLink>
+            </div>
+          </div>
+        )}
+      />
+    </ManagedGateShell>
+  )
+}
+
+function normalizeAnnouncements(input: unknown): ManagedAnnouncement[] {
+  if (!Array.isArray(input)) return []
+  return input
+    .map((item): ManagedAnnouncement | null => {
+      if (!item || typeof item !== 'object') return null
+      const record = item as Record<string, unknown>
+      const id = typeof record.id === 'string' && record.id.trim() ? record.id.trim() : ''
+      if (!id) return null
+      return {
+        id,
+        title: typeof record.title === 'string' && record.title.trim() ? record.title.trim() : '公告',
+        body: typeof record.body === 'string' ? record.body : '',
+        level: record.level === 'success' || record.level === 'warning' || record.level === 'error' ? record.level : 'info',
+        enabled: record.enabled !== false,
+        startsAt: typeof record.startsAt === 'string' ? record.startsAt : typeof record.starts_at === 'string' ? record.starts_at : null,
+        endsAt: typeof record.endsAt === 'string' ? record.endsAt : typeof record.ends_at === 'string' ? record.ends_at : null,
+        createdBy: typeof record.createdBy === 'string' ? record.createdBy : null,
+        createdAt: typeof record.createdAt === 'string' ? record.createdAt : '',
+        updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : '',
+      }
+    })
+    .filter((item): item is ManagedAnnouncement => Boolean(item && item.enabled !== false && (item.title || item.body)))
+}
+
+function AnnouncementStrip() {
+  const showToast = useStore((s) => s.showToast)
+  const [announcements, setAnnouncements] = useState<ManagedAnnouncement[]>([])
+
+  useEffect(() => {
+    let cancelled = false
+    adminApi.userAnnouncements()
+      .then((response) => {
+        if (!cancelled) setAnnouncements(normalizeAnnouncements(response?.announcements))
+      })
+      .catch((err) => {
+        console.warn('Managed announcements unavailable', err)
+        if (!cancelled) setAnnouncements([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  if (!announcements.length) return null
+
+  const dismiss = async (announcement: ManagedAnnouncement) => {
+    setAnnouncements((items) => items.filter((item) => item.id !== announcement.id))
+    try {
+      await adminApi.dismissAnnouncement(announcement.id)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  const announcement = announcements[0]
+  const toneClass = announcement.level === 'warning'
+    ? 'border-amber-200 bg-amber-50/80 text-amber-900 dark:border-amber-400/20 dark:bg-amber-400/10 dark:text-amber-100'
+    : announcement.level === 'error'
+      ? 'border-red-200 bg-red-50/80 text-red-900 dark:border-red-400/20 dark:bg-red-400/10 dark:text-red-100'
+      : announcement.level === 'success'
+        ? 'border-emerald-200 bg-emerald-50/80 text-emerald-900 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-100'
+        : 'border-sky-200 bg-sky-50/80 text-sky-900 dark:border-sky-400/20 dark:bg-sky-400/10 dark:text-sky-100'
+
+  return (
+    <section className={`mb-4 rounded-2xl border px-4 py-3 text-sm shadow-sm ${toneClass}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="font-bold">{announcement.title}</div>
+          {announcement.body && <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed opacity-85">{announcement.body}</p>}
+        </div>
+        <button
+          type="button"
+          onClick={() => void dismiss(announcement)}
+          className="shrink-0 rounded-lg px-2 py-1 text-xs font-semibold opacity-70 transition hover:bg-white/50 hover:opacity-100 dark:hover:bg-white/[0.08]"
+        >
+          知道了
+        </button>
+      </div>
+      {announcements.length > 1 && <div className="mt-2 text-[11px] opacity-70">还有 {announcements.length - 1} 条公告，关闭后继续查看。</div>}
+    </section>
+  )
+}
+
 function AdminApp() {
   return (
     <>
       <main className="min-h-screen bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
-        <AdminPanel surface="admin" />
+        <Suspense fallback={<FullPageStatus title="正在加载管理员控制台" description="正在准备 Provider、队列、模板和统计配置…" />}>
+          <AdminPanel surface="admin" />
+        </Suspense>
       </main>
       <Toast />
     </>
@@ -173,7 +373,7 @@ function ManagedGateShell(props: { children: React.ReactNode }) {
         <div className="safe-area-x mx-auto grid min-h-screen max-w-6xl items-center gap-8 px-4 py-8 lg:grid-cols-[minmax(0,0.95fr)_minmax(360px,440px)]">
           <section className="space-y-7">
             <div>
-              <div className="text-xs font-semibold uppercase tracking-[0.24em] text-blue-500">GPT Image Playground</div>
+              <div className="text-xs font-semibold uppercase tracking-[0.24em] text-blue-500">Image Gateway Studio</div>
               <h1 className="mt-3 max-w-2xl text-4xl font-black tracking-tight text-gray-950 dark:text-white sm:text-5xl">
                 登录后直接开始生成图片
               </h1>
@@ -444,57 +644,6 @@ function ManagedLoginGate(props: { auth: AuthMeResponse, onAuthChange: () => voi
           <a className="text-xs font-medium text-gray-400 transition hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300" href="/admin">
             管理员入口
           </a>
-        </div>
-      </div>
-    </section>
-  )
-}
-
-function formatQuota(user: ManagedUser) {
-  return user.quotaLimit == null ? `${user.quotaUsed} / ∞` : `${user.quotaUsed} / ${user.quotaLimit}`
-}
-
-function ManagedSessionBanner(props: { auth: AuthMeResponse, onAuthChange?: () => void }) {
-  const showToast = useStore((s) => s.showToast)
-  const [busy, setBusy] = useState(false)
-  const user = props.auth.user
-  if (!user) return null
-
-  async function logout() {
-    setBusy(true)
-    try {
-      await adminApi.logout()
-      props.onAuthChange?.()
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <section className="mb-4 rounded-2xl border border-blue-100 bg-blue-50/80 px-4 py-3 text-sm text-blue-800 shadow-sm dark:border-blue-500/20 dark:bg-blue-500/10 dark:text-blue-100">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="font-bold">托管网关已启用</div>
-          <div className="mt-0.5 text-xs leading-relaxed text-blue-700/80 dark:text-blue-100/80">
-            {user.email} · 额度 {formatQuota(user)} · 已连接到管理员配置的生成服务。
-          </div>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          {user.role === 'admin' && (
-            <a className="rounded-xl bg-white px-3 py-2 text-xs font-semibold text-blue-700 transition hover:bg-blue-50 dark:bg-white/[0.08] dark:text-blue-100 dark:hover:bg-white/[0.12]" href="/admin">
-              打开管理员控制台
-            </a>
-          )}
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void logout()}
-            className="rounded-xl border border-blue-200/70 bg-transparent px-3 py-2 text-xs font-semibold text-blue-700 transition hover:bg-white/70 disabled:cursor-not-allowed disabled:opacity-50 dark:border-blue-300/20 dark:text-blue-100 dark:hover:bg-white/[0.08]"
-          >
-            退出登录
-          </button>
         </div>
       </div>
     </section>

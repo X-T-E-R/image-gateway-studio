@@ -38,6 +38,8 @@ import { validateMaskMatchesImage } from './lib/canvasImage'
 import { orderInputImagesForMask } from './lib/mask'
 import { getChangedParams, normalizeParamsForSettings } from './lib/paramCompatibility'
 import { isManagedGatewayProfile } from './lib/managedGatewayProfile'
+import { renderPromptTemplate } from './lib/promptTemplates'
+import { adminApi, type ManagedGenerationTask } from './lib/adminApi'
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate'
 
 // ===== Image cache =====
@@ -651,6 +653,165 @@ function genId(): string {
   return Date.now().toString(36) + (++uid).toString(36) + Math.random().toString(36).slice(2, 6)
 }
 
+function toMillis(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value.trim()) {
+    const ms = Date.parse(value)
+    return Number.isFinite(ms) ? ms : null
+  }
+  return null
+}
+
+function readStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is string => typeof item === 'string')
+}
+
+function readParams(value: unknown): TaskParams {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return normalizeParamsForSettings({ ...DEFAULT_PARAMS, ...(value as Partial<TaskParams>) }, DEFAULT_SETTINGS, { hasInputImages: false })
+  }
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return normalizeParamsForSettings({ ...DEFAULT_PARAMS, ...(parsed as Partial<TaskParams>) }, DEFAULT_SETTINGS, { hasInputImages: false })
+      }
+    } catch {
+      // Ignore malformed server metadata and fall back to defaults.
+    }
+  }
+  return { ...DEFAULT_PARAMS }
+}
+
+function managedServerTaskToTaskRecord(serverTask: ManagedGenerationTask): TaskRecord | null {
+  if (!serverTask || typeof serverTask !== 'object') return null
+  const clientTaskId = typeof serverTask.clientTaskId === 'string' && serverTask.clientTaskId.trim()
+    ? serverTask.clientTaskId.trim()
+    : ''
+  const id = clientTaskId || (typeof serverTask.id === 'string' && serverTask.id.trim() ? serverTask.id.trim() : '')
+  if (!id) return null
+  const rawPrompt = serverTask.rawPrompt ?? serverTask.raw_prompt ?? serverTask.sourcePrompt ?? null
+  const submittedPrompt = serverTask.submittedPrompt ?? serverTask.submitted_prompt ?? serverTask.prompt ?? null
+  const createdAt = toMillis(serverTask.createdAt ?? serverTask.created_at) ?? Date.now()
+  const finishedAt = toMillis(serverTask.finishedAt ?? serverTask.finished_at)
+  const status = serverTask.status === 'done' || serverTask.status === 'error' || serverTask.status === 'running'
+    ? serverTask.status
+    : finishedAt
+      ? 'done'
+      : 'running'
+  const params = readParams(serverTask.params ?? serverTask.paramsJson ?? serverTask.params_json)
+  const task: TaskRecord = {
+    id,
+    serverTaskId: typeof serverTask.id === 'string' ? serverTask.id : null,
+    prompt: typeof submittedPrompt === 'string' ? submittedPrompt : typeof rawPrompt === 'string' ? rawPrompt : '',
+    rawPrompt: typeof rawPrompt === 'string' ? rawPrompt : undefined,
+    submittedPrompt: typeof submittedPrompt === 'string' ? submittedPrompt : undefined,
+    params,
+    apiProvider: typeof (serverTask.apiProvider ?? serverTask.api_provider) === 'string' ? String(serverTask.apiProvider ?? serverTask.api_provider) : undefined,
+    apiProfileId: typeof (serverTask.apiProfileId ?? serverTask.api_profile_id) === 'string' ? String(serverTask.apiProfileId ?? serverTask.api_profile_id) : undefined,
+    apiProfileName: typeof (serverTask.apiProfileName ?? serverTask.api_profile_name) === 'string' ? String(serverTask.apiProfileName ?? serverTask.api_profile_name) : undefined,
+    apiModel: typeof (serverTask.apiModel ?? serverTask.api_model) === 'string' ? String(serverTask.apiModel ?? serverTask.api_model) : undefined,
+    gatewayGroupId: typeof (serverTask.gatewayGroupId ?? serverTask.gateway_group_id ?? serverTask.groupId) === 'string' ? String(serverTask.gatewayGroupId ?? serverTask.gateway_group_id ?? serverTask.groupId) : null,
+    gatewayGroupName: typeof (serverTask.gatewayGroupName ?? serverTask.gateway_group_name ?? serverTask.groupName) === 'string' ? String(serverTask.gatewayGroupName ?? serverTask.gateway_group_name ?? serverTask.groupName) : null,
+    promptTemplateId: typeof (serverTask.promptTemplateId ?? serverTask.prompt_template_id ?? serverTask.templateId) === 'string' ? String(serverTask.promptTemplateId ?? serverTask.prompt_template_id ?? serverTask.templateId) : null,
+    promptTemplateName: typeof (serverTask.promptTemplateName ?? serverTask.prompt_template_name ?? serverTask.templateName) === 'string' ? String(serverTask.promptTemplateName ?? serverTask.prompt_template_name ?? serverTask.templateName) : null,
+    inputImageIds: readStringArray(serverTask.inputImageIds ?? serverTask.input_image_ids),
+    maskTargetImageId: null,
+    maskImageId: null,
+    outputImages: readStringArray(serverTask.outputImages ?? serverTask.output_images),
+    rawImageUrls: readStringArray(serverTask.rawImageUrls ?? serverTask.raw_image_urls),
+    status,
+    error: typeof serverTask.error === 'string' ? serverTask.error : null,
+    createdAt,
+    finishedAt: status === 'running' ? null : finishedAt,
+    elapsed: typeof serverTask.elapsed === 'number'
+      ? serverTask.elapsed
+      : typeof serverTask.elapsed_ms === 'number'
+        ? serverTask.elapsed_ms
+        : finishedAt
+          ? Math.max(0, finishedAt - createdAt)
+          : null,
+  }
+  return task
+}
+
+function managedTaskPayload(task: TaskRecord): Record<string, unknown> {
+  return {
+    clientTaskId: task.id,
+    status: task.status,
+    rawPrompt: task.rawPrompt ?? task.sourcePrompt ?? task.prompt,
+    submittedPrompt: task.submittedPrompt ?? task.prompt,
+    params: task.params,
+    apiProvider: task.apiProvider ?? null,
+    apiProfileId: task.apiProfileId ?? null,
+    apiProfileName: task.apiProfileName ?? null,
+    apiModel: task.apiModel ?? null,
+    gatewayGroupId: task.gatewayGroupId ?? null,
+    gatewayGroupName: task.gatewayGroupName ?? null,
+    promptTemplateId: task.promptTemplateId ?? null,
+    promptTemplateName: task.promptTemplateName ?? null,
+    inputImageIds: task.inputImageIds,
+    maskTargetImageId: task.maskTargetImageId ?? null,
+    maskImageId: task.maskImageId ?? null,
+    outputImages: task.outputImages,
+    rawImageUrls: task.rawImageUrls ?? [],
+    error: task.error,
+    createdAt: new Date(task.createdAt).toISOString(),
+    finishedAt: task.finishedAt ? new Date(task.finishedAt).toISOString() : null,
+    elapsed: task.elapsed,
+  }
+}
+
+async function createManagedServerTask(task: TaskRecord): Promise<string | null> {
+  try {
+    const response = await adminApi.createUserTask(managedTaskPayload(task))
+    return response?.task?.id ?? null
+  } catch (err) {
+    console.warn('Managed task create failed; continuing with local history', err)
+    return null
+  }
+}
+
+async function updateManagedServerTask(task: TaskRecord) {
+  const serverId = task.serverTaskId || task.id
+  try {
+    await adminApi.updateUserTask(serverId, managedTaskPayload(task))
+  } catch (err) {
+    console.warn('Managed task update failed; continuing with local history', err)
+  }
+}
+
+async function deleteManagedServerTask(task: TaskRecord) {
+  const serverId = task.serverTaskId || task.id
+  try {
+    await adminApi.deleteUserTask(serverId)
+  } catch (err) {
+    console.warn('Managed task delete failed; continuing with local history', err)
+  }
+}
+
+export async function loadManagedServerTasks() {
+  let response: { tasks: ManagedGenerationTask[] } | null = null
+  try {
+    response = await adminApi.userTasks()
+  } catch (err) {
+    console.warn('Managed task history load failed; keeping local history', err)
+    return
+  }
+  if (!response) return
+  const serverTasks = response.tasks
+    .map(managedServerTaskToTaskRecord)
+    .filter((task): task is TaskRecord => Boolean(task))
+    .sort((a, b) => b.createdAt - a.createdAt)
+  const currentTasks = useStore.getState().tasks
+  const serverIds = new Set(serverTasks.flatMap((task) => [task.id, task.serverTaskId].filter((id): id is string => Boolean(id))))
+  const localOnly = currentTasks.filter((task) => !serverIds.has(task.id) && !(task.serverTaskId && serverIds.has(task.serverTaskId)))
+  const merged = [...serverTasks, ...localOnly].sort((a, b) => b.createdAt - a.createdAt)
+  useStore.getState().setTasks(merged)
+  await Promise.all(merged.map((task) => putTask(task)))
+}
+
 export function getCodexCliPromptKey(settings: AppSettings): string {
   const profile = getActiveApiProfile(settings)
   return `${profile.baseUrl}\n${profile.apiKey}`
@@ -1176,15 +1337,37 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
     useStore.getState().setParams(normalizedParamPatch)
   }
 
+  const isManagedSubmitProfile = isManagedGatewayProfile(activeProfile)
+  const selectedTemplate = isManagedSubmitProfile
+    ? normalizedSettings.managedPromptTemplates?.find((template) =>
+      template.id === normalizedSettings.selectedPromptTemplateId && template.enabled !== false,
+    ) ?? null
+    : null
+  const processedPrompt = selectedTemplate
+    ? renderPromptTemplate(selectedTemplate.body, { prompt: prompt.trim(), params: normalizedParams })
+    : prompt.trim()
+  const rawPrompt = prompt.trim()
+  const selectedGroup = isManagedSubmitProfile
+    ? normalizedSettings.managedGatewayGroups?.find((group) =>
+      group.id === normalizedSettings.selectedManagedGatewayGroupId && group.enabled !== false,
+    ) ?? null
+    : null
+
   const taskId = genId()
   const task: TaskRecord = {
     id: taskId,
-    prompt: prompt.trim(),
+    prompt: processedPrompt,
+    rawPrompt,
+    submittedPrompt: processedPrompt,
     params: normalizedParams,
     apiProvider: activeProfile.provider,
     apiProfileId: activeProfile.id,
     apiProfileName: activeProfile.name,
     apiModel: activeProfile.model,
+    gatewayGroupId: selectedGroup?.id ?? null,
+    gatewayGroupName: selectedGroup?.name ?? null,
+    promptTemplateId: selectedTemplate?.id ?? null,
+    promptTemplateName: selectedTemplate?.name ?? null,
     inputImageIds: orderedInputImages.map((i) => i.id),
     maskTargetImageId,
     maskImageId,
@@ -1199,6 +1382,16 @@ export async function submitTask(options: { allowFullMask?: boolean; useCurrentA
   const latestTasks = useStore.getState().tasks
   useStore.getState().setTasks([task, ...latestTasks])
   await putTask(task)
+  if (isManagedSubmitProfile) {
+    void createManagedServerTask(task).then((serverTaskId) => {
+      if (!serverTaskId) return
+      updateTaskInStore(taskId, { serverTaskId })
+      const current = useStore.getState().tasks.find((item) => item.id === taskId)
+      if (current && current.status !== 'running') {
+        void updateManagedServerTask({ ...current, serverTaskId })
+      }
+    })
+  }
 
   if (settings.clearInputAfterSubmit) {
     useStore.getState().setPrompt('')
@@ -1263,6 +1456,7 @@ async function executeTask(taskId: string) {
       prompt: replaceImageMentionsForApi(task.prompt, inputDataUrls.length),
       params: task.params,
       inputImageDataUrls: inputDataUrls,
+      managedGatewayGroupId: task.gatewayGroupId ?? undefined,
       maskDataUrl,
       onFalRequestEnqueued: (request) => {
         falRequestInfo = request
@@ -1337,6 +1531,10 @@ async function executeTask(taskId: string) {
       falRecoverable: false,
       customRecoverable: false,
     })
+    const syncedTask = useStore.getState().tasks.find((t) => t.id === taskId)
+    if (syncedTask && isManagedGatewayProfile(activeProfile)) {
+      void updateManagedServerTask(syncedTask)
+    }
 
     useStore.getState().showToast(`生成完成，共 ${outputIds.length} 张图片`, 'success')
     const currentMask = useStore.getState().maskDraft
@@ -1366,6 +1564,10 @@ async function executeTask(taskId: string) {
         finishedAt: Date.now(),
         elapsed: Date.now() - task.createdAt,
       })
+      const syncedTask = useStore.getState().tasks.find((t) => t.id === taskId)
+      if (syncedTask && isManagedGatewayProfile(activeProfile)) {
+        void updateManagedServerTask(syncedTask)
+      }
       scheduleFalRecovery(taskId)
     } else if (latestCustomTaskInfo && isFalConnectionRecoverableError(err)) {
       updateTaskInStore(taskId, {
@@ -1376,6 +1578,10 @@ async function executeTask(taskId: string) {
         finishedAt: Date.now(),
         elapsed: Date.now() - task.createdAt,
       })
+      const syncedTask = useStore.getState().tasks.find((t) => t.id === taskId)
+      if (syncedTask && isManagedGatewayProfile(activeProfile)) {
+        void updateManagedServerTask(syncedTask)
+      }
       scheduleCustomRecovery(taskId)
     } else {
       let errorMessage = err instanceof Error ? err.message : String(err)
@@ -1392,6 +1598,10 @@ async function executeTask(taskId: string) {
         finishedAt: Date.now(),
         elapsed: Date.now() - task.createdAt,
       })
+      const syncedTask = useStore.getState().tasks.find((t) => t.id === taskId)
+      if (syncedTask && isManagedGatewayProfile(activeProfile)) {
+        void updateManagedServerTask(syncedTask)
+      }
       useStore.getState().setDetailTaskId(taskId)
     }
   } finally {
@@ -1447,7 +1657,7 @@ export async function retryTask(task: TaskRecord) {
 
 /** 复用配置 */
 export async function reuseConfig(task: TaskRecord) {
-  const { settings, setPrompt, setParams, setInputImages, setMaskDraft, clearMaskDraft, showToast, setConfirmDialog, setReusedTaskApiProfile } = useStore.getState()
+  const { settings, setSettings, setPrompt, setParams, setInputImages, setMaskDraft, clearMaskDraft, showToast, setConfirmDialog, setReusedTaskApiProfile } = useStore.getState()
   const normalizedSettings = normalizeSettings(settings)
   const currentProfile = getActiveApiProfile(settings)
   const matchedProfile = normalizedSettings.reuseTaskApiProfileTemporarily ? getTaskApiProfile(normalizedSettings, task) : null
@@ -1473,7 +1683,33 @@ export async function reuseConfig(task: TaskRecord) {
     }
   }
   setInputImages(imgs)
-  setPrompt(task.prompt)
+  setPrompt(task.rawPrompt ?? task.sourcePrompt ?? task.prompt)
+  const settingsPatch: Partial<AppSettings> = {}
+  const missingSelectionMessages: string[] = []
+  if (task.promptTemplateId) {
+    const template = normalizedSettings.managedPromptTemplates?.find((item) => item.id === task.promptTemplateId && item.enabled !== false)
+    if (template) {
+      settingsPatch.selectedPromptTemplateId = template.id
+    } else {
+      settingsPatch.selectedPromptTemplateId = ''
+      missingSelectionMessages.push(`提示词模板「${task.promptTemplateName || task.promptTemplateId}」已不可用`)
+    }
+  }
+  if (task.gatewayGroupId) {
+    const group = normalizedSettings.managedGatewayGroups?.find((item) => item.id === task.gatewayGroupId && item.enabled !== false)
+    if (group) {
+      settingsPatch.selectedManagedGatewayGroupId = group.id
+    } else {
+      settingsPatch.selectedManagedGatewayGroupId = ''
+      missingSelectionMessages.push(`渠道「${task.gatewayGroupName || task.gatewayGroupId}」已不可用`)
+    }
+  }
+  if (Object.keys(settingsPatch).length) {
+    setSettings(settingsPatch)
+  }
+  for (const message of missingSelectionMessages) {
+    showToast(message, 'info')
+  }
   const maskTargetImageId = task.maskTargetImageId ?? (task.maskImageId ? task.inputImageIds[0] : null)
   if (maskTargetImageId && task.maskImageId && imgs.some((img) => img.id === maskTargetImageId)) {
     const maskDataUrl = await ensureImageCached(task.maskImageId)
@@ -1547,6 +1783,7 @@ export async function removeMultipleTasks(taskIds: string[]) {
   }
 
   setTasks(remaining)
+  await Promise.all(tasks.filter((t) => toDelete.has(t.id) && (t.serverTaskId || t.gatewayGroupId || t.promptTemplateId)).map((t) => deleteManagedServerTask(t)))
   for (const id of taskIds) {
     await dbDeleteTask(id)
   }
@@ -1592,6 +1829,9 @@ export async function removeTask(task: TaskRecord) {
   // 从列表移除
   const remaining = tasks.filter((t) => t.id !== task.id)
   setTasks(remaining)
+  if (task.serverTaskId || task.gatewayGroupId || task.promptTemplateId) {
+    await deleteManagedServerTask(task)
+  }
   await dbDeleteTask(task.id)
 
   // 找出其他任务仍引用的图片
@@ -1817,7 +2057,7 @@ export async function exportData(options: ExportOptions = { exportConfig: true, 
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `gpt-image-playground-${formatExportFileTime(new Date(exportedAt))}.zip`
+    a.download = `image-gateway-studio-${formatExportFileTime(new Date(exportedAt))}.zip`
     a.click()
     URL.revokeObjectURL(url)
     useStore.getState().showToast('数据已导出', 'success')

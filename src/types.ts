@@ -85,6 +85,16 @@ export interface AppSettings {
   enterSubmit: boolean
   profiles: ApiProfile[]
   activeProfileId: string
+  managedGatewayGroups?: Array<{
+    id: string
+    name: string
+    description?: string
+    enabled?: boolean
+    gatewayProfile?: { model?: string; timeout?: number; apiMode?: 'images' | 'responses' | 'both' }
+  }>
+  selectedManagedGatewayGroupId?: string
+  managedPromptTemplates?: Array<{ id: string; scope: 'shared' | 'user'; name: string; body: string; enabled?: boolean }>
+  selectedPromptTemplateId?: string
 }
 
 // ===== 任务参数 =====
@@ -128,7 +138,14 @@ export type TaskStatus = 'running' | 'done' | 'error'
 
 export interface TaskRecord {
   id: string
+  /** Backward-compatible submitted/rendered prompt used for generation/history display */
   prompt: string
+  /** Original editor prompt before client-side template rendering */
+  rawPrompt?: string
+  /** Legacy/alias source prompt name accepted during imports/server sync */
+  sourcePrompt?: string
+  /** Prompt actually submitted upstream after template rendering */
+  submittedPrompt?: string
   params: TaskParams
   /** 生成时使用的 Provider 类型 */
   apiProvider?: ApiProvider
@@ -138,6 +155,13 @@ export interface TaskRecord {
   apiProfileName?: string
   /** 生成时使用的模型 ID */
   apiModel?: string
+  /** 托管网关分组与提示词模板元信息 */
+  gatewayGroupId?: string | null
+  gatewayGroupName?: string | null
+  promptTemplateId?: string | null
+  promptTemplateName?: string | null
+  /** Server-side managed task id when task metadata is synced by the managed backend */
+  serverTaskId?: string | null
   /** fal.ai 队列请求 ID，用于连接断开后的结果恢复 */
   falRequestId?: string
   /** fal.ai 队列 endpoint，用于连接断开后的状态和结果查询 */

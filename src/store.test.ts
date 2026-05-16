@@ -3,6 +3,7 @@ import { DEFAULT_PARAMS } from './types'
 import { createDefaultFalProfile, createDefaultOpenAIProfile, DEFAULT_SETTINGS, normalizeSettings } from './lib/apiProfiles'
 import type { StoredImage, StoredImageThumbnail, TaskRecord } from './types'
 import { getSelectedImageMentionLabel } from './lib/promptImageMentions'
+import { MANAGED_GATEWAY_PROFILE_ID, MANAGED_GATEWAY_PLACEHOLDER_KEY } from './lib/managedGatewayProfile'
 vi.mock('./lib/db', () => {
   const tasks = new Map<string, TaskRecord>()
   const images = new Map<string, StoredImage>()
@@ -50,8 +51,28 @@ vi.mock('./lib/db', () => {
     },
   }
 })
+vi.mock('./lib/api', () => ({
+  callImageApi: vi.fn(async () => ({
+    images: [],
+    rawImageUrls: [],
+    actualParams: {},
+    actualParamsList: [],
+    revisedPrompts: [],
+  })),
+}))
+vi.mock('./lib/adminApi', () => ({
+  adminApiUrl: (path: string) => path,
+  MANAGED_GATEWAY_BASE_URL: '/api/gateway/v1',
+  adminApi: {
+    createUserTask: vi.fn(async () => null),
+    updateUserTask: vi.fn(async () => null),
+    deleteUserTask: vi.fn(async () => null),
+    userTasks: vi.fn(async () => null),
+  },
+}))
 import { clearImages, putImage } from './lib/db'
 import { editOutputs, getPersistedState, getTaskApiProfile, markInterruptedOpenAIRunningTasks, reuseConfig, submitTask, useStore } from './store'
+import { adminApi } from './lib/adminApi'
 
 const imageA = { id: 'image-a', dataUrl: 'data:image/png;base64,a' }
 const imageB = { id: 'image-b', dataUrl: 'data:image/png;base64,b' }
@@ -283,6 +304,83 @@ describe('reused task API profile', () => {
     expect(state.prompt).toBe(taskPrompt)
   })
 
+  it('reuses raw prompt and restores current managed template and group selections', async () => {
+    useStore.setState({
+      settings: normalizeSettings({
+        ...useStore.getState().settings,
+        managedGatewayGroups: [{ id: 'group-1', name: '绘画渠道', enabled: true }],
+        managedPromptTemplates: [{ id: 'template-1', scope: 'shared', name: '电影模板', body: 'Style {{prompt}}', enabled: true }],
+        selectedManagedGatewayGroupId: '',
+        selectedPromptTemplateId: '',
+      }),
+    })
+
+    await reuseConfig(task({
+      prompt: 'Style raw prompt',
+      rawPrompt: 'raw prompt',
+      submittedPrompt: 'Style raw prompt',
+      gatewayGroupId: 'group-1',
+      gatewayGroupName: '绘画渠道',
+      promptTemplateId: 'template-1',
+      promptTemplateName: '电影模板',
+    }))
+
+    const state = useStore.getState()
+    expect(state.prompt).toBe('raw prompt')
+    expect(state.settings.selectedManagedGatewayGroupId).toBe('group-1')
+    expect(state.settings.selectedPromptTemplateId).toBe('template-1')
+  })
+
+  it('clears unavailable managed template and group selections during reuse', async () => {
+    useStore.setState({
+      settings: normalizeSettings({
+        ...useStore.getState().settings,
+        managedGatewayGroups: [{ id: 'group-1', name: '禁用渠道', enabled: false }],
+        managedPromptTemplates: [{ id: 'template-1', scope: 'shared', name: '禁用模板', body: 'Style {{prompt}}', enabled: false }],
+        selectedManagedGatewayGroupId: '',
+        selectedPromptTemplateId: '',
+      }),
+    })
+
+    await reuseConfig(task({
+      rawPrompt: 'raw prompt',
+      gatewayGroupId: 'group-1',
+      gatewayGroupName: '禁用渠道',
+      promptTemplateId: 'template-1',
+      promptTemplateName: '禁用模板',
+    }))
+
+    const state = useStore.getState()
+    expect(state.prompt).toBe('raw prompt')
+    expect(state.settings.selectedManagedGatewayGroupId).toBe('')
+    expect(state.settings.selectedPromptTemplateId).toBe('')
+    expect(state.showToast).toHaveBeenCalledWith('提示词模板「禁用模板」已不可用', 'info')
+    expect(state.showToast).toHaveBeenCalledWith('渠道「禁用渠道」已不可用', 'info')
+  })
+
+  it('falls back to the submitted prompt when reusing older managed tasks without rawPrompt', async () => {
+    useStore.setState({
+      settings: normalizeSettings({
+        ...useStore.getState().settings,
+        managedGatewayGroups: [{ id: 'group-1', name: '绘画渠道', enabled: true }],
+        managedPromptTemplates: [{ id: 'template-1', scope: 'shared', name: '电影模板', body: 'Style {{prompt}}', enabled: true }],
+        selectedManagedGatewayGroupId: '',
+        selectedPromptTemplateId: '',
+      }),
+    })
+
+    await reuseConfig(task({
+      prompt: 'legacy submitted prompt',
+      gatewayGroupId: 'group-1',
+      promptTemplateId: 'template-1',
+    }))
+
+    const state = useStore.getState()
+    expect(state.prompt).toBe('legacy submitted prompt')
+    expect(state.settings.selectedManagedGatewayGroupId).toBe('group-1')
+    expect(state.settings.selectedPromptTemplateId).toBe('template-1')
+  })
+
   it('clears temporary reuse when switching current settings to the reused API profile', async () => {
     await reuseConfig(task({ apiProvider: 'fal', apiProfileId: falProfile.id }))
 
@@ -326,5 +424,54 @@ describe('reused task API profile', () => {
       cancelText: '放弃提交',
     }))
     expect(state.showSettings).toBe(false)
+  })
+})
+
+describe('managed prompt template task submission', () => {
+  beforeEach(() => {
+    vi.mocked(adminApi.createUserTask).mockClear()
+    const managedProfile = createDefaultOpenAIProfile({
+      id: MANAGED_GATEWAY_PROFILE_ID,
+      name: '托管网关',
+      baseUrl: '/api/gateway/v1',
+      apiKey: MANAGED_GATEWAY_PLACEHOLDER_KEY,
+    })
+    useStore.setState({
+      settings: normalizeSettings({
+        ...DEFAULT_SETTINGS,
+        profiles: [managedProfile],
+        activeProfileId: MANAGED_GATEWAY_PROFILE_ID,
+        managedGatewayGroups: [{ id: 'group-1', name: '绘画渠道', enabled: true }],
+        selectedManagedGatewayGroupId: 'group-1',
+        managedPromptTemplates: [{ id: 'template-1', scope: 'shared', name: '电影模板', body: 'Style: {{prompt}} / {{quality}}', enabled: true }],
+        selectedPromptTemplateId: 'template-1',
+      }),
+      prompt: 'a castle',
+      inputImages: [],
+      maskDraft: null,
+      params: { ...DEFAULT_PARAMS, quality: 'high' },
+      tasks: [],
+      showToast: vi.fn(),
+      setConfirmDialog: vi.fn(),
+    })
+  })
+
+  it('stores raw and submitted prompts plus selected managed metadata', async () => {
+    await submitTask()
+
+    const created = useStore.getState().tasks[0]
+    expect(created.rawPrompt).toBe('a castle')
+    expect(created.submittedPrompt).toBe('Style: a castle / high')
+    expect(created.prompt).toBe('Style: a castle / high')
+    expect(created.gatewayGroupId).toBe('group-1')
+    expect(created.gatewayGroupName).toBe('绘画渠道')
+    expect(created.promptTemplateId).toBe('template-1')
+    expect(created.promptTemplateName).toBe('电影模板')
+    expect(adminApi.createUserTask).toHaveBeenCalledWith(expect.objectContaining({
+      rawPrompt: 'a castle',
+      submittedPrompt: 'Style: a castle / high',
+      gatewayGroupId: 'group-1',
+      promptTemplateId: 'template-1',
+    }))
   })
 })

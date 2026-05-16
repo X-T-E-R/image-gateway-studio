@@ -1,185 +1,327 @@
-# 托管模式：Node + SQLite 网关
+# Managed Mode Guide
 
-托管模式适合把 GPT Image Playground 部署成多人共用的小型图片生成门户。部署 Owner 在首次启动时创建唯一管理员账号，集中配置共享 provider / API Key 池；普通用户登录后通过同源 Node 后端的 `/api/gateway/v1` 生成图片，不需要手动填写上游 Base URL 或 API Key。
+Managed mode turns Image Gateway Studio into a shared image-generation gateway. One Node service serves the frontend, owns `/api/*`, stores SQLite data, and routes authenticated users through provider key pools configured by the deployment Owner.
 
-## 静态模式 vs 托管模式
+Use this guide when you want a public self-hosted gateway, a team portal, quotas, invites, OIDC, server-side provider keys, or admin usage records. If you only need a personal static playground with your own API key in the browser, use Personal / static mode instead.
 
-| 项目 | 纯静态模式 | 托管模式 |
+[中文版本](managed-mode.zh-CN.md) · [Back to README](../README.md)
+
+## Architecture
+
+| Area | Personal / static mode | Managed mode |
 | --- | --- | --- |
-| 部署方式 | 只部署 `dist/` | 运行 `npm run server`（先 `npm run build`） |
-| API Key 存放位置 | 浏览器本地配置 | 服务端 SQLite |
-| 登录 / 管理员 | 无 | 唯一 Owner/Admin + 普通用户 |
-| 邀请码 / OIDC / 配额 | 无 | 有 |
-| 请求出口 | 浏览器直连 provider | 服务器转发到 provider |
-| 使用统计 | 仅本地历史 | 服务端 `usage_events` 聚合 |
+| Runtime | Static files only | Node server + built frontend |
+| API requests | Browser calls providers directly | Browser calls same-origin `/api/gateway/v1`; server calls providers |
+| API keys | Browser storage | SQLite records protected by `APP_SECRET`; responses show masked previews only |
+| Users | No login | Single Owner/Admin plus ordinary users |
+| Access control | Local profile choice | Login, invites, OIDC, groups, quotas |
+| History | Browser IndexedDB | Server task, asset, usage, and gateway job records |
+| Public deployment fit | No | Yes |
 
-如果你只是个人使用，继续部署静态模式就够了。只有运行 `npm run server` 时，根路径 `/` 才会进入托管登录门禁，`/admin` 才会显示 Owner 控制台；如果托管后端不可用，前端会自动回到原来的静态 / 浏览器本地 API 配置模式。
+Public managed deployments should fail loudly if auth or `/api/*` is unavailable. Set `IMAGE_GATEWAY_STUDIO_PUBLIC_MANAGED=true`, `IMAGE_GATEWAY_STUDIO_MANAGED_PUBLIC=true`, `GPT_IMAGE_PLAYGROUND_PUBLIC_MANAGED=true`, `GPT_IMAGE_PLAYGROUND_MANAGED_PUBLIC=true`, `MANAGED_PUBLIC_MODE=true`, or build with `VITE_MANAGED_PUBLIC_MODE=true` so the root page does not fall back to the personal direct-provider experience when the managed backend is expected.
 
-## 运行要求
+## Requirements
 
-- Node.js 环境，且已执行 `npm install`。
-- 先执行 `npm run build`，因为 Node 服务会直接提供 `dist/`。
-- 推荐让同一个公开域名同时服务页面和 `/api/*`。
-- 当前后端**没有内建 CORS 支持**。不要把静态页面放在一个独立域名，再直接跨域请求另一个托管 API 域名；如需前置反向代理，请把两者整到同一公开 origin 下。
-- 默认数据库文件写入 `data/gpt-image-playground.sqlite`，部署前确认运行用户有写权限。
+- Node.js `>=24.0.0` for the managed server.
+- A built frontend (`npm run build`) when running the Node server directly.
+- A stable `APP_SECRET` before saving provider keys or OIDC client secrets.
+- A persistent SQLite path, usually `/data/image-gateway-studio.sqlite` in Docker.
+- Same-origin frontend and API. Do not deploy the page on one domain and expose `/api/*` on another unless you add and maintain a compatible CORS layer yourself.
 
-## 启动命令
+## Docker Compose
 
-```bash
-npm install
-npm test
-npm run build
-npm run server
+The public image is:
+
+```text
+ghcr.io/x-t-e-r/image-gateway-studio:latest
 ```
 
-默认服务地址为 `http://localhost:8787`。
+Typical Compose shape:
 
-健康检查：
+```yaml
+services:
+  image-gateway-studio:
+    image: ghcr.io/x-t-e-r/image-gateway-studio:latest
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-https://images.example.com}"
+      APP_SECRET: "${APP_SECRET:?set APP_SECRET to a long random value before starting}"
+      IMAGE_GATEWAY_STUDIO_DB: "/data/image-gateway-studio.sqlite"
+      GPT_IMAGE_PLAYGROUND_DB: "/data/image-gateway-studio.sqlite"
+      IMAGE_GATEWAY_STUDIO_PUBLIC_MANAGED: "true"
+      GPT_IMAGE_PLAYGROUND_PUBLIC_MANAGED: "true"
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
+      MAX_BODY_BYTES: "${MAX_BODY_BYTES:-83886080}"
+    volumes:
+      - image-gateway-studio-data:/data
+
+volumes:
+  image-gateway-studio-data:
+```
+
+Start a production-like deployment:
+
+```bash
+export PUBLIC_BASE_URL=https://images.example.com
+export APP_SECRET="$(openssl rand -hex 32)"
+docker compose up -d
+```
+
+PowerShell:
+
+```powershell
+$env:PUBLIC_BASE_URL="https://images.example.com"
+$env:APP_SECRET=(openssl rand -hex 32)
+docker compose up -d
+```
+
+Local HTTP evaluation:
+
+```bash
+export PUBLIC_BASE_URL=http://localhost:8787
+export COOKIE_SECURE=false
+export APP_SECRET="$(openssl rand -hex 32)"
+docker compose up -d
+```
+
+Use `COOKIE_SECURE=false` only for local HTTP. Public deployments should use HTTPS and secure cookies.
+
+Health checks:
 
 ```bash
 curl http://localhost:8787/api/health
+docker compose ps
+docker compose logs -f
 ```
 
-成功时返回类似：
+A fresh deployment returns a response similar to:
 
 ```json
 {"ok":true,"managed":true,"bootstrapRequired":true}
 ```
 
-如果在启动 `npm run server` 前没有构建，服务端会返回提示，要求先执行 `npm run build`。
-
-## 常用环境变量
-
-| 变量 | 默认值 | 用途 |
-| --- | --- | --- |
-| `HOST` | `0.0.0.0` | Node 服务监听地址。 |
-| `PORT` | `8787` | Node 服务监听端口。 |
-| `PUBLIC_BASE_URL` | 从请求头推断 | 公开访问地址。反向代理、HTTPS、OIDC 回调场景建议显式设置。 |
-| `GPT_IMAGE_PLAYGROUND_DB` / `DATABASE_PATH` | `data/gpt-image-playground.sqlite` | SQLite 数据库路径。 |
-| `APP_SECRET` | 空 | 用于加密新保存的 provider key 和 OIDC client secret。为空时仍可运行，但只做明文可逆封装，不适合生产。 |
-| `COOKIE_SECURE` | 跟随 `PUBLIC_BASE_URL` 是否为 HTTPS | 设为 `true` 时 session cookie 带 `Secure`。 |
-| `SESSION_COOKIE_NAME` | `gip_session` | 登录 session cookie 名称。 |
-| `MAX_BODY_BYTES` | `83886080` | 网关请求体大小上限，默认 80 MiB。 |
-| `GATEWAY_QUEUE_WAIT_TIMEOUT_SECONDS` | `900` | 单个 HTTP 请求在队列里等待可用容量的最长时间，超时后返回队列等待超时并释放预扣额度。 |
-| `GATEWAY_QUEUE_STALE_SECONDS` | `900` | 无心跳的 queued/running 网关任务会被标记为 expired，避免断连或崩溃后的幽灵任务永久阻塞 FIFO。 |
-| `VITE_ADMIN_API_URL` | 空 | 前端构建期 API 前缀。优先保持为空，让内置 Node 服务同源提供页面和 API；只有在你已通过反向代理把它们整理到同一公开 origin 下时，才需要改它。 |
-
-生产部署建议至少设置：
+## Docker CLI
 
 ```bash
-PUBLIC_BASE_URL=https://your-domain.example
-APP_SECRET=<long-random-secret>
-GPT_IMAGE_PLAYGROUND_DB=/data/gpt-image-playground.sqlite
-npm run server
+docker run -d \
+  --name image-gateway-studio \
+  --restart unless-stopped \
+  -p 8787:8787 \
+  -v image-gateway-studio-data:/data \
+  -e PUBLIC_BASE_URL=https://images.example.com \
+  -e APP_SECRET=replace-with-a-long-random-secret \
+  -e IMAGE_GATEWAY_STUDIO_DB=/data/image-gateway-studio.sqlite \
+  -e IMAGE_GATEWAY_STUDIO_PUBLIC_MANAGED=true \
+  ghcr.io/x-t-e-r/image-gateway-studio:latest
 ```
 
-> `APP_SECRET` 一旦用于保存 provider key / OIDC secret，就不要随意更换；否则旧密钥将无法正常解密。
+## Direct Node Server
 
-## `/admin` Owner/Admin 控制台
-
-1. 启动服务并打开页面。
-2. 直接打开 `/admin`。
-3. 当后端尚无 Owner/Admin 时，页面会显示 **初始化部署 Owner** 表单。
-4. 填写邮箱、显示名和至少 8 位密码，提交后即自动登录。
-
-只有没有 Owner/Admin 时，`/api/auth/bootstrap` 才允许创建唯一管理员。后端和数据库都会阻止第二个管理员创建或普通用户被提升为管理员。后续登录走邮箱 + 密码，session 保存在 HTTP-only、SameSite=Lax cookie 中。
-
-Owner 专属的 provider/key、队列、邀请码、OIDC、用户额度和统计都只在 `/admin` 渲染。普通 Settings 不再包含“托管后台”页签；普通用户访问 `/admin` 时只会看到无权限提示和返回首页 / 退出登录操作。
-
-## 根路径登录门禁与普通用户体验
-
-在托管后端可用时，根路径 `/` 会先读取 `/api/auth/me`：
-
-- 后端不可用或返回的不是托管认证状态：继续渲染原来的静态 playground，保留 Settings 里的 API 配置能力。
-- 后端可用但还没有 Owner：提示部署者前往 `/admin` 初始化。
-- 已有 Owner 但当前未登录：先显示邮箱密码登录、邀请码注册和可用的 OIDC 登录入口，不显示 playground。
-- 登录后：渲染 playground，并显示当前账号、额度、退出登录；Owner 还会看到 `/admin` 链接。
-
-登录后的托管模式会自动创建或更新本地 API 配置：
-
-```text
-provider: openai
-baseUrl: /api/gateway/v1
-apiKey: managed-gateway
+```bash
+npm install
+npm test
+npm run build
+PUBLIC_BASE_URL=http://localhost:8787 APP_SECRET=dev-only-secret npm run server
 ```
 
-这个占位 `apiKey` 只用于满足前端配置结构；真正的上游密钥依然由服务端 provider/key 池决定。普通托管用户不需要、也不会在 Settings 里看到上游 Base URL、API Key、provider manifest 导入或 provider/key 管理控件。
+The server listens on `http://localhost:8787` by default. If `dist/` is missing, build first.
 
-## Provider、Key、优先级与轮转
+## First-Run Owner Checklist
 
-Owner 可以配置多个 OpenAI 兼容 provider，每个 provider 又可以挂多个 API Key。普通用户不会看到 provider URL、API Key、邀请、OIDC secret 或全局统计，只使用 Owner 配好的共享网关。
+1. Open `/admin`.
+2. When no Owner exists, create the first Owner/Admin account.
+3. Add at least one provider.
+4. Add at least one API key to the provider. The UI should show only masked previews after saving.
+5. Configure provider/key concurrency and the global queue if needed.
+6. Decide how users join: invites, OIDC, or both.
+7. Set default groups and quotas for new users.
+8. Visit `/`, log in as a normal user, and run a small generation through `/api/gateway/v1`.
 
-当前可用的转发能力仍以 OpenAI-compatible HTTP 合同为主。后端可区分 `openai-compatible`、`openai-images`、`responses-image` 和保留的 `custom-http` provider 类型；其中 `custom-http` 的提交/轮询映射尚未实现为通用翻译层，不要把它当作已支持的自定义协议适配器。
+Only `POST /api/auth/bootstrap` may create the Owner, and only while no admin exists. The database also protects the single-owner invariant.
 
-实际路由规则：
+## Core Environment Variables
 
-1. 只考虑 **已启用** 且支持当前请求类型的 provider。
-2. provider 按 `priority` **从小到大** 排序；相同优先级再按 ID 排序。
-3. 进入某个 provider 后，在它的启用 key 之间按轮询方式选择。
-4. 如果上游返回 `408`、`409`、`425`、`429` 或 `5xx`，后端会尝试下一个可用 key，必要时继续切到下一个 provider。
-5. 非重试型错误会直接回传给浏览器，并写入使用记录。
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `HOST` | `0.0.0.0` | Managed Node listen host. |
+| `PORT` | `8787` | Managed Node listen port. |
+| `PUBLIC_BASE_URL` | inferred from request | Public origin used for redirects, OIDC callback URLs, and cookie decisions. Set it explicitly in production. |
+| `IMAGE_GATEWAY_STUDIO_DB` / `GPT_IMAGE_PLAYGROUND_DB` / `DATABASE_PATH` | `data/image-gateway-studio.sqlite` | SQLite database path. Prefer `IMAGE_GATEWAY_STUDIO_DB`; the older aliases still work for compatibility. |
+| `IMAGE_GATEWAY_STUDIO_ASSETS_DIR` / `GPT_IMAGE_PLAYGROUND_ASSETS_DIR` / `ASSETS_DIR` | `data/assets` | Directory for persisted generated assets when the server stores inline image payloads. |
+| `APP_SECRET` | empty | Stable secret used to encrypt newly saved provider keys and OIDC client secrets. Required for managed Docker and production. |
+| `COOKIE_SECURE` | derived from HTTPS/public URL | Session cookie `Secure` flag. Set `false` only for local HTTP testing. |
+| `SESSION_COOKIE_NAME` | `gip_session` | Session cookie name. |
+| `MAX_BODY_BYTES` | `83886080` | Gateway request body limit, default 80 MiB. |
+| `GATEWAY_QUEUE_WAIT_TIMEOUT_SECONDS` | `900` | Maximum time an HTTP caller waits for gateway capacity. |
+| `GATEWAY_QUEUE_STALE_SECONDS` | `900` | Stale queued/running job expiry threshold. |
+| `TRUST_PROXY_HEADERS` | `false` | Trust forwarded protocol, host, and IP headers only behind a sanitizing reverse proxy. |
+| `AUTH_RATE_LIMIT_MAX` | server default | Auth endpoint rate limit. |
+| `GATEWAY_RATE_LIMIT_MAX` | server default | Gateway ingress rate limit. |
+| `IMAGE_GATEWAY_STUDIO_PUBLIC_MANAGED` / `IMAGE_GATEWAY_STUDIO_MANAGED_PUBLIC` / `GPT_IMAGE_PLAYGROUND_PUBLIC_MANAGED` / `GPT_IMAGE_PLAYGROUND_MANAGED_PUBLIC` | unset | Runtime public managed markers. The `*_MANAGED_PUBLIC` spellings are legacy aliases. |
+| `MANAGED_PUBLIC_MODE` | unset | Additional runtime public managed marker. |
+| `VITE_MANAGED_PUBLIC_MODE` | unset | Build-time public managed marker for the frontend. |
+| `VITE_ADMIN_API_URL` | empty | Optional frontend API prefix. Leave empty for same-origin managed deployments. |
 
-API Key 只在创建或更新时提交给后端。列表和详情只返回脱敏预览，不返回明文。
+Do not rotate `APP_SECRET` casually. If it changes, existing encrypted provider keys and OIDC client secrets cannot be decrypted.
 
-## 队列与并发控制
+## Reverse Proxy And TLS
 
-托管网关保持同步 HTTP 合同：浏览器仍然调用 `/api/gateway/v1/images/generations`、`/api/gateway/v1/images/edits` 或 `/api/gateway/v1/responses`，请求在服务端进入内部队列并等待可用 provider/key 槽位，最终仍返回上游兼容的响应体和状态码。
+Recommended production shape:
 
-Owner 可以在 `/admin` 设置：
+- Put Caddy, Nginx, Traefik, or a platform load balancer in front of the container.
+- Serve the public site over HTTPS.
+- Proxy both `/` and `/api/*` to the same managed service.
+- Set `PUBLIC_BASE_URL=https://your-domain.example`.
+- Keep `COOKIE_SECURE=true`.
+- Set `TRUST_PROXY_HEADERS=true` only when the proxy strips untrusted client-supplied `X-Forwarded-*` headers and writes correct values.
+- Register the OIDC callback as `<PUBLIC_BASE_URL>/api/auth/oidc/callback`.
 
-- provider 级 `maxConcurrentRequests`：留空表示按启用 key 的容量汇总；设置后会限制该 provider 的总并发。
-- key 级 `maxConcurrentRequests`：默认 `1`，小于 `1` 的输入会被服务端钳制到 `1`。
-- 队列 `concurrency`：`0` 表示自动按启用 provider/key 容量推导；正数表示全局运行中请求上限。
-- 队列 `maxAttempts`：控制可重试路由失败最多尝试多少个 route。
+## Provider Routing, Quotas, And Jobs
 
-后端会用 SQLite `route_locks` 记录活跃 `(provider_id, key_id)` 租约，请求结束、上游失败或超时后都会释放；租约也带过期时间，避免崩溃后永久占用容量。Provider 的 `timeout` 会通过 `AbortController` 取消上游请求，超时会作为可重试路由失败处理。
+Owner-configured providers can have multiple API keys. The gateway:
 
-如果浏览器断开连接，当前排队请求会被标记为 `cancelled` 并退回预扣额度。若进程崩溃导致排队任务没有机会收到断连事件，后续请求或队列状态刷新会把超过 `GATEWAY_QUEUE_STALE_SECONDS` 且没有心跳的任务标记为 `expired`，避免旧任务永久挡住 FIFO。
+1. filters enabled providers that support the requested API mode;
+2. applies group permissions and provider priority;
+3. selects enabled keys with per-key concurrency limits;
+4. queues requests when global/provider/key capacity is full;
+5. reserves user quota before upstream attempts;
+6. refunds reserved quota if all upstream attempts fail;
+7. records usage events and gateway jobs for admin statistics.
 
-## 托管网关配置怎么启用
+Ordinary users do not see upstream base URLs, provider keys, OIDC secrets, invite internals, or global statistics.
 
-普通用户和 Owner 登录托管模式后，前端会自动选择本地“托管网关”配置并指向 `/api/gateway/v1`。Owner 仍可在 `/admin` 控制台里手动刷新这份本地配置，但普通用户不需要点击额外开关，也不需要知道真实 provider 地址或密钥。
+## Storage Scalability And Asset Lifecycle
 
-## 用户、邀请码与配额
+Managed mode should keep SQLite as the default persistence layer for the current single-instance deployment target. SQLite is a good fit for one active Node server, dozens to low hundreds of users, and ordinary team-scale generation history. The earlier bottlenecks are usually queue pressure, synchronous admin statistics, and filesystem asset growth rather than provider/user configuration tables.
 
-- 管理接口都要求已登录且是唯一 Owner/Admin。
-- 托管 MVP 不支持第二管理员、角色提升/降级、RBAC、组织或租户隔离。
-- 普通用户可以通过 Owner 生成的邀请码注册。
-- 邀请码可设置备注、最大使用次数、过期时间，以及注册后默认额度。
-- Owner 只能在用户管理中调整普通用户的 `status` 和 `quota_limit`；`quota_limit` 留空表示不限额，`quota_used` 会随着托管网关请求递增。
+Treat the following as planning ranges, not hard limits:
 
-网关会在请求转发前预扣额度：
+| Area | Practical range | Watch for |
+| --- | --- | --- |
+| Provider, key, user, group, invite, and template tables | Small operational tables; SQLite is sufficient | Unexpectedly large admin lists or slow Owner pages |
+| `gateway_jobs` and `usage_events` | Hundreds of thousands of rows are usually manageable on a single server | `1M+` rows can make all-time stats and P95 calculations noticeably slow; `5M+` rows should use retention, summaries, or a separate analytics store |
+| `generation_tasks` | Tens of thousands of task records are reasonable | `100k+` rows need careful indexing, pagination, and retention; `1M+` rows should be treated as archival/analytics territory |
+| Asset directory | Bounded by disk and backup policy | At 2 MiB per image, 100k images is about 200 GiB before thumbnails or duplicates |
+| Queued HTTP callers | Keep waiting callers low and bounded | Dozens of simultaneous waiters can create more pressure than the SQLite file size because each waiter polls for capacity |
 
-- JSON 请求优先使用正数 `n` 作为消耗单位。
-- 图片编辑、multipart 请求，或缺少 `n` 的请求按 `1` 个单位计算。
-- 如果所有上游尝试都失败，会退回本次预扣额度。
-- 成功或失败的转发尝试都会写入 `usage_events`，Owner 可在 `/admin` 查看 provider、key、用户维度的统计。
+Near-term improvements should stay compatible with SQLite:
 
-## OIDC 登录
+1. Replace tight queue polling with an event-driven or backoff-based wait strategy. Prefer a maintained OSS package for generic retry/backoff behavior instead of maintaining a hand-rolled exponential-backoff primitive. For this Node `>=24` ESM project, `p-retry` is the first package to evaluate; `async-retry` or `exponential-backoff` can be considered if their APIs better fit a specific path. Any retry loop still needs jitter, maximum delay caps, retry predicates, `AbortSignal` cancellation, and gateway observability.
+2. Add targeted indexes and/or cached summaries before changing databases: examples include queue/job time indexes, usage-event composite indexes for common stat windows, and task indexes for admin filters.
+3. Bound operational history. A retention or archive job for old `usage_events`, `gateway_jobs`, deleted tasks, and stale sessions will keep the single-file database predictable.
+4. Avoid all-time stats as the default dashboard query. Prefer recent windows, cached aggregates, or precomputed daily summaries for long-running deployments.
 
-OIDC 配置位于 `/admin` 的 **OIDC 配置** 区块，需要填写：
+Image assets currently have two different lifecycles:
+
+- Personal/static mode stores task records, full images, and thumbnails in browser IndexedDB. It deduplicates images by content hash, cleans local orphan images on startup, and removes unreferenced local images when tasks are deleted. Large exports still read all selected images into memory to build the ZIP.
+- Managed mode stores task metadata in SQLite. The current managed frontend syncs prompts, params, image ids, and raw image URLs; it does not upload inline generated image bytes as managed `assets` by default. The backend API can accept asset metadata and can persist inline `dataUrl`, `b64Json`, or `base64` payloads under `IMAGE_GATEWAY_STUDIO_ASSETS_DIR`.
+
+Server-side asset files need explicit lifecycle work before they should be treated as fully managed storage:
+
+- Replacing a task's `assets` list deletes old SQLite asset rows but does not remove previously written files.
+- User and admin task deletion are soft deletes. Deleted tasks disappear from normal lists and storage summaries, but their asset rows and files can remain.
+- Storage summaries count active task assets only; they do not expose bytes from deleted tasks or filesystem files that no longer have a live metadata row.
+- Admins can see task/storage summaries and per-task safe asset metadata, but there is no full asset browser, per-asset delete/download action, orphan-file report, retention policy, hard purge, or filesystem garbage collector yet.
+
+If server-side asset files are enabled, monitor both SQLite and the asset directory. Backups must include the SQLite files, the asset directory, and the matching `APP_SECRET`.
+
+## OIDC
+
+OIDC is configured in `/admin`:
 
 - `issuer`
 - `clientId`
-- 可选 `clientSecret`
-- `scopes`
-- 可选自定义回调地址
+- optional `clientSecret`
+- scopes, usually `openid email profile`
+- optional explicit redirect URI
 
-如果没有手动填写回调地址，后端默认使用：
+If no redirect URI is provided, the backend uses:
 
 ```text
 <PUBLIC_BASE_URL>/api/auth/oidc/callback
 ```
 
-建议在 OIDC 服务商后台登记同一个回调地址。
+Disable auto-registration when users should need an invite. Enable it only when the identity provider and domain policy are trusted.
 
-- 开启 **允许 OIDC 自动注册** 后，新用户可直接创建账号。
-- 关闭自动注册时，新 OIDC 用户必须带邀请码登录（`/api/auth/oidc/start?invite=...`）。
-- 已存在同邮箱账号的用户，首次 OIDC 登录时会自动关联 OIDC subject。
+## Backup And Restore
 
-## 验证清单
+SQLite is suitable for one active writer. Do not run multiple application instances against the same SQLite file.
 
-至少验证下面几项：
+Back up with the app stopped or idle. Include `assets/` when server-side asset files are present:
+
+```bash
+docker compose stop image-gateway-studio
+docker run --rm -v image-gateway-studio-data:/data -v "$PWD:/backup" alpine \
+  sh -c 'cd /data && tar czf /backup/image-gateway-studio-data.tgz *.sqlite* assets 2>/dev/null || tar czf /backup/image-gateway-studio-data.tgz *.sqlite*'
+docker compose up -d
+```
+
+Restore:
+
+```bash
+docker compose down
+docker run --rm -v image-gateway-studio-data:/data -v "$PWD:/backup" alpine \
+  sh -c 'cd /data && rm -f *.sqlite* && rm -rf assets && tar xzf /backup/image-gateway-studio-data.tgz'
+docker compose up -d
+```
+
+If your Compose project creates a prefixed volume name, check it with:
+
+```bash
+docker volume ls
+```
+
+Restore with the same `APP_SECRET` used when the provider keys were saved. If the backup contains managed asset files, restore the matching `assets/` directory with the database.
+
+## Upgrade And Rollback
+
+Before upgrading:
+
+1. Back up SQLite.
+2. Record the current image tag.
+3. Confirm `APP_SECRET` is recoverable.
+
+Upgrade:
+
+```bash
+docker compose pull
+docker compose up -d
+curl http://localhost:8787/api/health
+```
+
+Production deployments should pin versioned images, for example:
+
+```text
+ghcr.io/x-t-e-r/image-gateway-studio:v0.4.0
+```
+
+Rollback:
+
+1. Stop the container.
+2. Switch the image tag back.
+3. Keep the same data volume and `APP_SECRET`.
+4. Restore the pre-upgrade SQLite backup if the old version cannot read the migrated database.
+5. Start the service and verify `/api/health`, login, provider list, and one small generation.
+
+## CI/CD
+
+The repository uses GitHub Actions to build the static app, publish the Docker image from `deploy/Dockerfile`, and optionally trigger a deployment hook. A typical release flow is:
+
+1. Run `npm test`.
+2. Run `npm run build`.
+3. Create a version tag such as `v0.4.0`.
+4. Let the Docker workflow publish `ghcr.io/x-t-e-r/image-gateway-studio` tags.
+5. Upgrade production to the pinned tag after taking a backup.
+
+Forks should update workflow image names, package ownership, deployment hooks, and any public badge links.
+
+## Validation Checklist
+
+Run:
 
 ```bash
 npm test
@@ -187,22 +329,22 @@ npm run build
 curl http://localhost:8787/api/health
 ```
 
-手动验证建议：
+Manual smoke checks:
 
-1. 首次打开 `/admin` 时能看到唯一 Owner/Admin 初始化表单。
-2. 初始化后可以登录 / 退出登录。
-3. 能新增 provider 和至少一个 API Key。
-4. 登录普通用户后，根路径会自动把浏览器活跃配置指向 `/api/gateway/v1`，Settings 不显示普通上游 API 配置。
-5. 第二次 bootstrap 会失败，用户管理里没有角色提升/降级入口。
-6. 用邀请注册普通用户，确认额度和状态可由 Owner 修改，普通用户无法访问 provider/key/invite/OIDC/user/stats 管理接口。
-7. 如启用 OIDC，确认回调能回到 `/?auth=oidc` 并带上登录 session。
+1. `/admin` shows first-run bootstrap when no Owner exists.
+2. Bootstrap creates exactly one Owner and logs in.
+3. Provider and key creation works; saved keys are masked in responses and UI.
+4. `/` shows login for unauthenticated users after Owner setup.
+5. A normal user can generate through `/api/gateway/v1`.
+6. Settings for ordinary managed users do not expose upstream API-key controls.
+7. Quota changes, invites, OIDC login, logout, and `/api/health` behave as expected.
 
-## 回滚到静态模式
+## Troubleshooting
 
-托管模式不会迁移或删除浏览器里的本地配置与历史记录。要回到静态模式：
-
-1. 停止 Node 后端。
-2. 在设置里切回原来的本地 API 配置，或删除“托管网关”配置。
-3. 继续把 `dist/` 当作普通静态站点部署。
-
-如果只是本地测试托管模式，删除 `data/gpt-image-playground.sqlite` 可重置后端状态。
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Login works on HTTPS but not local HTTP | Secure cookie on HTTP | Set `PUBLIC_BASE_URL=http://localhost:8787` and `COOKIE_SECURE=false` for local evaluation. |
+| Provider keys cannot be decrypted after restore | `APP_SECRET` changed | Restore the original `APP_SECRET` used with that database. |
+| OIDC callback URL mismatch | Wrong public origin | Set `PUBLIC_BASE_URL` and register `<PUBLIC_BASE_URL>/api/auth/oidc/callback`. |
+| Root page falls back to personal mode on a public deployment | Public managed marker missing or `/api/health` not managed | Set `IMAGE_GATEWAY_STUDIO_PUBLIC_MANAGED=true` (or one of its compatibility aliases) or `VITE_MANAGED_PUBLIC_MODE=true`, and make `/api/*` same-origin. |
+| Rate limits show proxy IPs | Forwarded headers are not trusted or proxy is not sanitizing | Configure the proxy correctly, then set `TRUST_PROXY_HEADERS=true`. |

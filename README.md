@@ -1,419 +1,273 @@
 <div align="center">
 
-# 🎨 GPT Image Playground
+# Image Gateway Studio
 
-[![GitHub Repo stars](https://img.shields.io/github/stars/CookSleep/gpt_image_playground?style=flat-square&color=eab308)](https://github.com/CookSleep/gpt_image_playground/stargazers)
-[![GitHub forks](https://img.shields.io/github/forks/CookSleep/gpt_image_playground?style=flat-square&color=3b82f6)](https://github.com/CookSleep/gpt_image_playground/network/members)
-[![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](https://github.com/CookSleep/gpt_image_playground/blob/main/LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/X-T-E-R/image-gateway-studio?style=flat-square&color=eab308)](https://github.com/X-T-E-R/image-gateway-studio/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/X-T-E-R/image-gateway-studio?style=flat-square&color=3b82f6)](https://github.com/X-T-E-R/image-gateway-studio/network/members)
+[![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
 [![React](https://img.shields.io/badge/React-19-20232A?style=flat-square&logo=react&logoColor=61DAFB)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 
-**基于 OpenAI gpt-image-2 API 的图片生成与编辑工具**
+**A managed image-generation gateway and studio for OpenAI-compatible image APIs.**
 
-提供简洁精美的 Web UI，支持 OpenAI / OpenAI 兼容接口、fal.ai 与可导入的自定义 HTTP 服务商。<br>
-支持文本生图、参考图与遮罩编辑，数据纯本地化存储，带来流畅的历史记录与参数管理体验。
+Image Gateway Studio gives you a clean web studio for text-to-image, image editing, prompt iteration, provider routing, quotas, and shared image-generation access. Run it as a personal static app with browser-local settings, or deploy it as a managed multi-user gateway where an Owner controls provider keys, user access, quotas, and usage records.
 
-<br>
-
-[![Vercel 在线体验](https://img.shields.io/badge/Vercel-%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-black?style=for-the-badge&logo=vercel&logoColor=white)](https://gpt-image-playground.cooksleep.dev)
-&nbsp;&nbsp;&nbsp;
-[![GitHub Pages 在线体验](https://img.shields.io/badge/GitHub%20Pages-%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-222222?style=for-the-badge&logo=github&logoColor=white)](https://cooksleep.github.io/gpt_image_playground)
+[中文说明](README.zh-CN.md) · [Managed mode guide](docs/managed-mode.md) · [Public repository](https://github.com/X-T-E-R/image-gateway-studio)
 
 </div>
-
-<br>
-
-> 💡 **提示**：若需调用非 HTTPS 的内网或本地 HTTP API，请使用 GitHub Pages 版本或自行部署，Vercel 部署的体验版绑定的 `.dev` 域名因安全策略通常要求接口必须为 HTTPS。
 
 ---
 
-## 📸 界面预览
+## Two Ways To Run It
+
+| Mode | Best for | Where data and keys live |
+| --- | --- | --- |
+| **Personal / static mode** | One person, static hosting, local experiments, bring-your-own provider key | Browser IndexedDB/localStorage. Requests go directly from the browser to the provider or to the local development proxy. |
+| **Managed mode** | Public self-hosting, teams, shared gateways, cost control, provider key pools | A Node server exposes the app and `/api/*`, stores SQLite task/usage records, protects provider keys with `APP_SECRET`, and gates users through login, invites, OIDC, groups, and quotas. |
+
+Privacy claims about browser-local API keys and history apply only to **Personal / static mode**. Public or multi-user deployments should use **Managed mode** and keep the app and `/api/*` on the same origin.
+
+## Screenshots
 
 <details>
-<summary><b>点击展开截图展示</b></summary>
-<br>
+<summary><strong>Open screenshots</strong></summary>
 
-<div align="center">
-  <b>桌面端主界面</b><br>
-  <img src="docs/images/example_pc_1.png" alt="桌面端主界面" />
-</div>
+<p align="center">
+  <strong>Desktop studio</strong><br>
+  <img src="docs/images/example_pc_1.png" alt="Desktop studio" />
+</p>
 
-<br>
+<p align="center">
+  <strong>Task details and actual parameters</strong><br>
+  <img src="docs/images/example_pc_2.png" alt="Task details and actual parameters" />
+</p>
 
-<div align="center">
-  <b>任务详情与实际参数</b><br>
-  <img src="docs/images/example_pc_2.png" alt="任务详情与实际参数" />
-</div>
+<p align="center">
+  <strong>Batch selection</strong><br>
+  <img src="docs/images/example_pc_3.png" alt="Batch selection" />
+</p>
 
-<br>
-
-<div align="center">
-  <b>桌面端批量选择</b><br>
-  <img src="docs/images/example_pc_3.png" alt="桌面端批量选择" />
-</div>
-
-<br>
-
-<div align="center">
-  <b>移动端主界面</b><br>
-  <img src="docs/images/example_mb_1.jpg" alt="移动端主界面" width="420" />
-</div>
-
-<br>
-
-<div align="center">
-  <b>移动端侧滑多选</b><br>
-  <img src="docs/images/example_mb_2.jpg" alt="移动端侧滑多选" width="420" />
-</div>
+<p align="center">
+  <strong>Mobile studio</strong><br>
+  <img src="docs/images/example_mb_1.jpg" alt="Mobile studio" width="420" />
+</p>
 
 </details>
 
----
+## Highlights
 
-## ✨ 核心特性
+- **Images API and Responses API support**: use `/v1/images` or `/v1/responses` with OpenAI-compatible providers.
+- **Image editing workflow**: upload reference images, paste or drag files, draw masks, and iterate from previous results.
+- **Managed gateway**: central provider/key storage, masked key previews, per-user quotas, invites, OIDC, provider groups, queueing, usage records, and admin statistics.
+- **Personal studio mode**: browser-local profiles, task history, image gallery, ZIP export, favorites, and direct provider access.
+- **Provider flexibility**: OpenAI-compatible APIs, fal.ai queue support, custom HTTP provider manifests, model overrides, local mock API, and importable settings links.
+- **Operational guardrails**: Docker image, SQLite persistence, health endpoint, secure-cookie defaults, `APP_SECRET` enforcement for managed Docker, and documented backup/rollback steps.
 
-### 🎨 强大的图像生成与编辑
-- **双模接口支持**：自由切换使用常规 `Images API` (`/v1/images`) 或 `Responses API` (`/v1/responses`)。
-- **参考图与遮罩**：支持上传最多 16 张参考图（支持剪贴板和拖拽）。内置可视化遮罩编辑器，自动预处理以符合官方分辨率限制。
-- **批量与迭代**：支持单次多图生成；一键将满意结果转为参考图，无缝开启下一轮修改。
+## Quick Start: Managed Docker Compose
 
-### ⚙️ 精细化参数追踪
-- **智能尺寸控制**：提供 1K/2K/4K 快速预设，自定义宽高时会自动规整至模型安全范围（16 的倍数、总像素校验等）。
-- **实际参数对比**：自动提取 API 响应中真实生效的尺寸、质量、耗时以及**模型改写后的提示词**，与你的请求参数高亮对比。支持定制化的参数列表横向平滑滚动体验。
+Managed mode is the recommended path for public self-hosting.
 
-### 📁 高效历史管理 (纯本地)
-- **瀑布流与画廊**：历史任务自动保存，支持按状态过滤、全屏大图预览与快捷下载。
-- **快捷批量操作**：桌面端支持鼠标拖拽框选、Ctrl/⌘ 连选，移动端支持顺滑侧滑多选；轻松实现批量收藏与清理。
-- **极致性能与隐私**：所有记录与图片均存放在浏览器 IndexedDB 中（采用 SHA-256 去重压缩），不经过任何第三方服务器。支持一键打包导出 ZIP 备份。
-
-### 🔌 多配置与服务商增强
-- **多配置管理**：支持创建并保存多个 API 配置（包含服务商、API Key、模型等），按需快速切换；支持一键复制当前配置到列表底部，并通过拖拽对配置列表与服务商列表进行自定义排序。
-- **多服务商接入**：内置 OpenAI 兼容接口（含 `Images API` 和 `Responses API`）、fal.ai（支持队列），并支持通过 JSON 导入自定义 HTTP 服务商配置（兼容同步/异步任务）。
-- **API 代理**：OpenAI 兼容接口与 fal.ai 均可配置自定义代理。其中 OpenAI 兼容接口可开启同源 `/api-proxy/` 代理，交由 Docker 或本地开发环境转发至真实 API，绕开浏览器 CORS 限制。
-- **Codex CLI 兼容模式**：对上游为 Codex CLI 的 API，开启后应用 Codex CLI 实际支持的参数，并将多图生成拆分为并发单图。
-- **提示词防改写**：Responses API 会始终在请求文本前加入强制指令防止提示词被改写；开启 Codex CLI 模式后，Images API 也会获得同等保护。
-- **智能诊断提示**：当检测到接口异常改写行为或缺少常规参数时，自动提示开启相应的兼容模式。
-- **习惯配置**：支持设置提交后清空输入、重启后保留历史输入、临时复用历史任务 API 配置等。
-
----
-
-## 🚀 部署与使用
-
-支持多种部署与开发方式。无论使用哪种方式，你都可以预设默认的 API 节点。
-
-### 托管模式（可选）
-
-默认部署方式仍是纯静态站点：API Key 保存在浏览器，本地历史记录写入 IndexedDB。  
-如果你想把它变成一个多人共用的小型图片门户，可以启用 **Node + SQLite 托管模式**：部署 Owner 只在 `/admin` 首次启动时创建一个管理员账号，并集中配置共享 provider / API Key 池。普通用户在根路径登录后会自动走托管网关生成图片，不需要手动填写上游 Base URL 或 API Key。
-
-**托管模式要求：**
-
-- 先执行一次前端构建，`npm run server` 会同时提供 `dist/` 和 `/api/*`。
-- 推荐直接使用项目自带的 Node 服务对外提供页面；如果前面还有 Nginx / Caddy，请把页面和 `/api/*` 反代到同一个公开域名。
-- 当前服务端**没有内建跨域 CORS 支持**，所以不要把静态页面放在一个域名、把托管 API 裸露在另一个域名后再指望直接连通。
-
-最小启动命令：
+1. Create deployment secrets:
 
 ```bash
-npm install
-npm run build
-npm run server
+export PUBLIC_BASE_URL=https://images.example.com
+export APP_SECRET="$(openssl rand -hex 32)"
 ```
 
-首次启动后：
-
-1. 打开 `/admin`。
-2. 创建唯一 Owner/Admin。
-3. 由 Owner 添加 provider 和 API Key，按需设置 provider/key 并发、全局队列上限、邀请码或 OIDC。
-4. 普通用户回到根路径登录；前端会自动创建并选择一个指向 `/api/gateway/v1` 的本地托管网关配置。
-
-托管后端可用时，未登录用户会先看到登录 / 邀请注册 / OIDC 入口，登录后才进入 playground。Settings 中不会显示普通上游 API 配置；Owner 专属的 provider/key、队列、邀请、OIDC、用户额度和统计只在 `/admin` 出现。后端不可用时，应用自动保留原来的静态模式和本地 API 配置行为。
-
-详细环境变量、OIDC、配额、轮转/队列策略、provider 类型边界、验证命令和回滚方式见 [托管模式文档](docs/managed-mode.md)。
-
-<details>
-<summary><strong>▲ 方式一：Vercel 一键部署 (推荐)</strong></summary>
-
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FCookSleep%2Fgpt_image_playground&project-name=gpt-image-playground&repository-name=gpt-image-playground)
-
-点击上方按钮导入仓库即可，Vercel 会自动执行构建并部署静态文件。
-
-**配置默认 API URL**：在 Vercel 项目的 **Settings → Environment Variables** 中添加 `VITE_DEFAULT_API_URL`（如 `https://api.openai.com/v1`），然后重新部署即可生效。
-
-**绑定自定义域名 (国内直连)**：Vercel 默认分配的 `.vercel.app` 域名在国内通常无法直接访问。如果你希望在国内直连访问，请在 Vercel 项目的 **Settings → Domains** 中绑定你自己的域名。
-
-**配置自动更新**：
-
-本项目已在 `vercel.json` 中关闭了默认的自动部署。若需在同步 GitHub 上游代码后自动更新 Vercel 部署：
-
-1. 在 Vercel 项目设置 **Settings -> Git** 的 **Deploy Hooks** 中创建一个名为 `Release` 的 Hook（Branch 填 `main`）并复制生成的 URL。
-2. 在你 Fork 的 GitHub 仓库设置 **Settings -> Secrets and variables -> Actions** 中，新建 Secret `VERCEL_DEPLOY_HOOK`，填入刚才的 URL。
-
-此后，每次在 GitHub 点击 **Sync fork** 同步上游，都会自动触发 Vercel 构建部署最新版。
-
-</details>
-
-<details>
-<summary><strong>☁️ 方式二：Cloudflare Workers 部署</strong></summary>
-
-项目已内置 Wrangler 配置，可将 Vite 构建产物作为 Cloudflare Workers 静态资源部署。
-
-**1. 登录 Cloudflare**
-
-```bash
-npx wrangler login
-```
-
-**2. 部署到 Workers**
-
-```bash
-npm run deploy:cf
-```
-
-部署脚本会先执行 `npm run build`，再通过 `wrangler deploy` 上传 `dist/` 目录。
-
-**配置默认 API URL**：Cloudflare Workers 的环境变量不会自动改写已经构建好的静态文件。若需预设默认 API 地址，请在构建前设置 `VITE_DEFAULT_API_URL` 后再部署。
-
-```bash
-VITE_DEFAULT_API_URL=https://api.openai.com/v1 npm run deploy:cf
-```
-
-PowerShell 示例：
+PowerShell:
 
 ```powershell
-$env:VITE_DEFAULT_API_URL="https://api.openai.com/v1"; npm run deploy:cf
+$env:PUBLIC_BASE_URL="https://images.example.com"
+$env:APP_SECRET=(openssl rand -hex 32)
 ```
 
-</details>
-
-<details>
-<summary><strong>🐳 方式三：Docker 部署</strong></summary>
-
-官方镜像已发布至 GitHub Container Registry。Docker 部署支持在运行时注入默认配置。
-
-**环境变量说明：**
-
-- `DEFAULT_API_URL`：设置页面上默认显示的 API 地址。
-- `API_PROXY_URL`：配置内置代理实际转发到的目标 API 地址（仅开启代理时有效）。
-- `ENABLE_API_PROXY`：设为 `true` 开启容器内置 Nginx 同源代理，用于解决浏览器跨域（CORS）限制。开启后，前端 **API 代理** 开关默认开启，浏览器会请求同源的 `/api-proxy/`，再由 Nginx 转发至 `API_PROXY_URL`；用户仍可在设置中手动关闭。
-- `LOCK_API_PROXY`：设为 `true` 时，在 `ENABLE_API_PROXY=true` 的前提下将前端 **API 代理** 开关强制锁定为开启，用户无法关闭。
-- `HOST` / `PORT`：指定容器内 Nginx 监听的地址和端口（默认 `0.0.0.0:80`）。
-
-> ⚠️ **安全警告**：开启 API 代理后，任何人都能将你的服务器作为代理来请求目标 API。建议仅在有访问控制（如 IP 白名单）或本地网络中开启。
-
-> 💡 **兼容迁移**：旧版本中的 `API_URL` 已拆分为 `DEFAULT_API_URL` 和 `API_PROXY_URL`。容器启动时会自动将遗留的 `API_URL` 作为两个新变量的兜底值，实现无缝兼容。建议更新配置文件，逐步迁移至新变量。
-
-**1. Docker CLI 示例**
+2. Start the service:
 
 ```bash
-docker run -d -p 8080:80 \
-  -e DEFAULT_API_URL=https://api.openai.com/v1 \
-  -e ENABLE_API_PROXY=true \
-  -e LOCK_API_PROXY=true \
-  -e API_PROXY_URL=https://api.openai.com/v1 \
-  ghcr.io/cooksleep/gpt_image_playground:latest
+docker compose up -d
 ```
 
-*(注：使用 host 网络时加 `--network host`，修改容器监听端口使用 `-e PORT=28080`)*
+3. Check the service:
 
-**2. Docker Compose 示例**
-
-```yaml
-services:
-  gpt-image-playground:
-    image: ghcr.io/cooksleep/gpt_image_playground:latest
-    environment:
-      - DEFAULT_API_URL=https://api.openai.com/v1
-    ports:
-      - "8080:80"
-    restart: unless-stopped
+```bash
+curl http://localhost:8787/api/health
+docker compose logs -f
 ```
 
-**更新说明：**
+4. Open `https://images.example.com/admin`, create the first Owner account, add a provider and at least one API key, then invite users or configure OIDC.
 
-使用 `latest` 标签时，重新拉取镜像并重启即可更新（如 `docker compose pull && docker compose up -d`）。若需固定版本可使用官方提供的版本号标签（如 `0.2.x`）。
+For local HTTP evaluation, disable secure cookies so the browser can send the session cookie over `http://localhost:8787`:
 
-</details>
+```bash
+export PUBLIC_BASE_URL=http://localhost:8787
+export COOKIE_SECURE=false
+export APP_SECRET="$(openssl rand -hex 32)"
+docker compose up -d
+```
 
-<details>
-<summary><strong>💻 方式四：本地开发与静态构建</strong></summary>
+Production deployments should use HTTPS and keep `COOKIE_SECURE=true`.
 
-**1. 环境准备与启动**
+### Docker CLI
 
-你可以在项目根目录新建 `.env.local` 文件配置默认 API URL（如 `VITE_DEFAULT_API_URL=https://api.openai.com/v1`）。然后安装依赖并启动：
+```bash
+docker run -d \
+  --name image-gateway-studio \
+  --restart unless-stopped \
+  -p 8787:8787 \
+  -v image-gateway-studio-data:/data \
+  -e PUBLIC_BASE_URL=https://images.example.com \
+  -e APP_SECRET=replace-with-a-long-random-secret \
+  -e IMAGE_GATEWAY_STUDIO_DB=/data/image-gateway-studio.sqlite \
+  -e IMAGE_GATEWAY_STUDIO_PUBLIC_MANAGED=true \
+  ghcr.io/x-t-e-r/image-gateway-studio:latest
+```
+
+The container runs the managed Node server, serves the built frontend, exposes `/api/health`, and stores SQLite data under `/data`. Managed Docker refuses to start without `APP_SECRET` because provider keys and OIDC client secrets must not be stored without a stable encryption secret.
+
+## Local Development
+
+Requirements:
+
+- Node.js `>=24.0.0` for the managed server, because it uses `node:sqlite`.
+- npm, Docker only if you want to test the container path.
 
 ```bash
 npm install
 npm run dev
 ```
 
-**2. 本地开发跨域代理 (可选)**
+Useful development commands:
 
-如果在本地开发时遇到浏览器的 CORS 限制，可开启本地代理转发：
+```bash
+npm test
+npm run build
+npm run mock:api
+PUBLIC_BASE_URL=http://localhost:8787 APP_SECRET=dev-only-secret npm run server
+```
+
+The Vite development server can use the optional local CORS helper:
 
 ```bash
 cp dev-proxy.config.example.json dev-proxy.config.json
 ```
 
-修改 `dev-proxy.config.json`，将 `target` 设置为真实的图片接口地址。重启开发服务器后，在页面设置中开启 **API 代理** 即可（请求将被转发如 `http://localhost:5173/api-proxy/... -> target/...`）。此功能仅在 `npm run dev` 阶段生效，不会影响打包产物。
+Edit `dev-proxy.config.json`, restart `npm run dev`, and enable **API proxy** in the app settings. This helper is for local development only; do not expose it as a public unauthenticated proxy.
 
-**3. 本地故障模拟 API (可选)**
+## Deployment Modes
 
-如果需要复现图片 URL 跨域、接口返回结构异常、原始响应查看等问题，可启动内置模拟服务：
+| Deployment | Use it for | Notes |
+| --- | --- | --- |
+| Managed Docker / Compose | Public or shared gateways | Recommended. One Node service serves the app and `/api/*`; SQLite lives on a persistent volume. |
+| Direct Node server | Custom hosts, PaaS, local managed testing | Run `npm run build` first, then `npm run server` with a stable `APP_SECRET`. |
+| Static build (`dist/`) | Personal mode and static demos | No login, quota, provider key pool, or server-side task storage. API keys stay in the browser. |
+| Vercel / GitHub Pages / static hosts | Personal mode only | Fine for bring-your-own-key use. Not recommended as a public multi-user gateway. |
 
-```powershell
-npm run mock:api
-```
+Do not deploy the static app on one origin and a bare `/api/*` gateway on another origin. Managed mode expects the app and API to share an origin.
 
-使用方式见 [本地故障模拟 API](docs/mock-image-api.md)。
+## Core Environment Variables
 
-**4. 构建静态产物**
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `HOST` | `0.0.0.0` | Managed Node listen host. |
+| `PORT` | `8787` | Managed Node listen port. |
+| `PUBLIC_BASE_URL` | inferred from request | Public origin used for cookies, redirects, and OIDC callback URLs. Set it explicitly in production. |
+| `APP_SECRET` | empty | Stable secret used to encrypt newly saved provider keys and OIDC client secrets. Required for managed Docker and production. |
+| `IMAGE_GATEWAY_STUDIO_DB` / `GPT_IMAGE_PLAYGROUND_DB` / `DATABASE_PATH` | `data/image-gateway-studio.sqlite` | SQLite database path. Prefer the new `IMAGE_GATEWAY_STUDIO_DB` name; the older aliases remain supported for compatibility. |
+| `IMAGE_GATEWAY_STUDIO_ASSETS_DIR` / `GPT_IMAGE_PLAYGROUND_ASSETS_DIR` / `ASSETS_DIR` | `data/assets` | Directory for persisted generated assets when the server stores inline image payloads. |
+| `COOKIE_SECURE` | follows HTTPS/public URL | Set `false` only for local HTTP evaluation. Use `true` with HTTPS. |
+| `TRUST_PROXY_HEADERS` | `false` | Set `true` only behind a proxy that strips untrusted `X-Forwarded-*` headers and rewrites them correctly. |
+| `MAX_BODY_BYTES` | `83886080` | Gateway request body limit, default 80 MiB. |
+| `GATEWAY_QUEUE_WAIT_TIMEOUT_SECONDS` | `900` | How long a synchronous gateway request waits for capacity. |
+| `GATEWAY_QUEUE_STALE_SECONDS` | `900` | How long abandoned queued/running gateway jobs remain valid without heartbeat. |
+| `IMAGE_GATEWAY_STUDIO_PUBLIC_MANAGED` / `IMAGE_GATEWAY_STUDIO_MANAGED_PUBLIC` / `GPT_IMAGE_PLAYGROUND_PUBLIC_MANAGED` / `GPT_IMAGE_PLAYGROUND_MANAGED_PUBLIC` / `MANAGED_PUBLIC_MODE` | unset | Runtime markers for public managed mode. The `*_MANAGED_PUBLIC` forms are legacy aliases that still work. |
+| `VITE_MANAGED_PUBLIC_MODE` | unset | Build-time equivalent of the public managed marker for the frontend. |
+| `VITE_ADMIN_API_URL` | empty | Optional frontend API prefix. Managed deployments should normally leave it empty for same-origin API calls. |
+
+Keep `APP_SECRET` together with your database backup. Changing it after saving provider keys prevents old secrets from being decrypted.
+
+## Backup And Restore
+
+Managed mode uses SQLite. A single SQLite database should be written by one running app instance. Do not mount the same `/data` volume into multiple active containers as a scaling strategy.
+
+Backup:
 
 ```bash
-npm run build
+docker compose stop image-gateway-studio
+docker run --rm -v image-gateway-studio-data:/data -v "$PWD:/backup" alpine \
+  sh -c 'cd /data && tar czf /backup/image-gateway-studio-data.tgz *.sqlite*'
+docker compose up -d
 ```
 
-构建输出的文件位于 `dist/` 目录下，可将其部署至任何静态文件服务器（如普通 Nginx、GitHub Pages、Netlify 等）。
+Restore:
 
-</details>
+```bash
+docker compose down
+docker run --rm -v image-gateway-studio-data:/data -v "$PWD:/backup" alpine \
+  sh -c 'cd /data && rm -f *.sqlite* && tar xzf /backup/image-gateway-studio-data.tgz'
+docker compose up -d
+```
 
----
+Use the same `APP_SECRET` when restoring a deployment.
 
-## 🛠️ URL 传参快速填充
+## Upgrade And Rollback
 
-应用支持通过 URL 查询参数快速填入配置，非常适合创建书签或集成分享。根据你的服务商类型，选择对应的方式：
+Before upgrading:
 
-**方式一：标准 OpenAI 兼容服务商**
-直接使用简短的查询参数配置：
-- `?apiUrl=https://你的代理地址.com`
-- `?apiKey=sk-xxxx`
-- `?apiMode=images` 或 `?apiMode=responses`（未传时默认为 `images`）
-- `?model=gpt-image-2`（未传时按 `apiMode` 使用默认模型）
-- `?codexCli=true`（开启 Codex CLI 兼容模式）
+1. Back up the SQLite files.
+2. Record the current image tag.
+3. Confirm you can retrieve the current `APP_SECRET`.
 
-例如，集成到 New API 的聊天系统：
+Upgrade:
+
+```bash
+docker compose pull
+docker compose up -d
+curl http://localhost:8787/api/health
+```
+
+For production, pin a version tag such as `ghcr.io/x-t-e-r/image-gateway-studio:vX.Y.Z` instead of relying on `latest` forever. To roll back, switch the image tag back, keep the same volume and `APP_SECRET`, and restore the pre-upgrade SQLite backup if the older version cannot read the migrated database.
+
+## CI/CD Overview
+
+This repository includes GitHub Actions for:
+
+- building the static frontend on version tags;
+- publishing a Docker image from `deploy/Dockerfile`;
+- optionally triggering an external deployment hook.
+
+Recommended release flow:
+
+1. Run `npm test` and `npm run build`.
+2. Tag a release, for example `v0.4.0`.
+3. Let the Docker workflow publish `ghcr.io/x-t-e-r/image-gateway-studio` tags.
+4. Update production to the pinned image tag after taking a database backup.
+
+If you fork the project, update the workflow image target and deployment hooks to match your own GitHub owner and package name.
+
+## Security Notes
+
+- Set a long random `APP_SECRET` before saving provider keys or OIDC client secrets.
+- Use HTTPS for public deployments and keep `COOKIE_SECURE=true`.
+- Set `TRUST_PROXY_HEADERS=true` only behind a proxy you control that sanitizes forwarded headers.
+- Keep `/admin` protected by the built-in login flow; do not put an unauthenticated reverse proxy in front of `/api/admin/*`.
+- Do not expose the local development `/api-proxy/` as a public service.
+- Rotate provider keys if they may have been exposed in browser-local Personal mode.
+- Back up SQLite and `APP_SECRET` together; the database alone is not enough to restore encrypted secrets.
+
+## Provider URL Presets
+
+Personal mode supports URL query presets for bookmarks and integrations:
 
 ```text
-https://gpt-image-playground.cooksleep.dev?apiUrl={address}&apiKey={key}&model={model}
+?apiUrl=https://api.example.com/v1&apiKey=sk-...&apiMode=images&model=gpt-image-2
 ```
 
-```text
-https://cooksleep.github.io/gpt_image_playground?apiUrl={address}&apiKey={key}&model={model}
-```
+For custom providers, use the `settings` query parameter with a URL-encoded JSON object containing `customProviders` and `profiles`. See [the custom provider prompt](docs/custom-provider-llm-prompt.md) for help turning provider API documentation into an importable manifest.
 
-**方式二：自定义格式服务商**
-如果需要导入自定义格式的 API 配置，请使用 `settings` 参数并传入 URL 编码后的完整 JSON：
-- `?settings={URL编码后的JSON}`（只读取 `customProviders` 和 `profiles` 列表）
+Avoid sharing URLs that include real API keys.
 
-> 推荐先在项目内完成配置生成与导入：
->
-> **设置 - API 配置 - 服务商类型 - 创建自定义服务商 - AI 一键生成与导入**
->
-> 完成后可在 **API 配置 - 当前配置** 使用右侧快捷按钮：
->
-> - **链接按钮**：复制可导入配置的 URL。复制时可选择不包含 API Key，并使用 `{address}`、`{key}`、`{model}` 等变量，便于在 New API 等平台中集成分享。
-> - **复制按钮**：将当前配置复制一份到配置列表底部，新配置名称会追加“（复制）”。
+## License And Acknowledgements
 
-JSON 结构示例：
+Image Gateway Studio is released under the [MIT License](LICENSE).
 
-```json
-{
-  "customProviders": [
-    {
-      "id": "custom-example-task",
-      "name": "示例异步任务服务商",
-      "submit": {
-        "path": "images/generations",
-        "method": "POST",
-        "contentType": "json",
-        "body": {
-          "model": "$profile.model",
-          "prompt": "$prompt",
-          "size": "$params.size",
-          "quality": "$params.quality",
-          "output_format": "$params.output_format",
-          "output_compression": "$params.output_compression",
-          "n": "$params.n",
-          "image_urls": "$inputImages.dataUrls"
-        },
-        "taskIdPath": "data.0.task_id"
-      },
-      "poll": {
-        "path": "tasks/{task_id}",
-        "method": "GET",
-        "intervalSeconds": 5,
-        "statusPath": "data.status",
-        "successValues": ["completed"],
-        "failureValues": ["failed", "cancelled"],
-        "errorPath": "data.error.message",
-        "result": {
-          "imageUrlPaths": ["data.result.images.*.url.*"],
-          "b64JsonPaths": []
-        }
-      }
-    }
-  ],
-  "profiles": [
-    {
-      "name": "示例异步任务服务商",
-      "provider": "custom-example-task",
-      "baseUrl": "https://api.example.com/v1",
-      "model": "example-image-model",
-      "apiMode": "images"
-    }
-  ]
-}
-```
-
-第三方服务商可以参考 [自定义服务商 LLM 提示词](docs/custom-provider-llm-prompt.md)，让 LLM 根据自己的 API 文档生成可导入的完整配置。导入后只需要在设置里补充 API Key。
-
----
-
-## 💻 技术栈
-
-<div align="center">
-  <br>
-  <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-20232A?style=for-the-badge&logo=react&logoColor=61DAFB" alt="React 19" /></a>
-  <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-007ACC?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript" /></a>
-  <a href="https://vite.dev/"><img src="https://img.shields.io/badge/Vite-B73BFE?style=for-the-badge&logo=vite&logoColor=FFD62E" alt="Vite" /></a>
-  <a href="https://tailwindcss.com/"><img src="https://img.shields.io/badge/Tailwind_CSS_3-38B2AC?style=for-the-badge&logo=tailwind-css&logoColor=white" alt="Tailwind CSS 3" /></a>
-  <a href="https://zustand.docs.pmnd.rs/"><img src="https://img.shields.io/badge/Zustand-764ABC?style=for-the-badge&logo=react&logoColor=white" alt="Zustand" /></a>
-  <br>
-  <br>
-</div>
-
-## 📄 许可证 & 致谢
-
-本项目基于 [MIT License](LICENSE) 开源。
-
-特别致谢：[LINUX DO](https://linux.do)
-
-## 💜 赞助支持
-
-<div align="center">
-
-如果这个项目对你有帮助，欢迎通过爱发电赞助支持，你的每一份鼓励都是持续更新的动力！
-
-<br>
-<br>
-
-<a href="https://www.ifdian.net/a/cooksleep">
-  <img src="https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-%E8%B5%9E%E5%8A%A9%E4%BD%9C%E8%80%85-946ce6?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAyMS4zNWwtMS40NS0xLjMyQzUuNCAxNS4zNiAyIDEyLjI4IDIgOC41IDIgNS40MiA0LjQyIDMgNy41IDNjMS43NCAwIDMuNDEuODEgNC41IDIuMDlDMTMuMDkgMy44MSAxNC43NiAzIDE2LjUgMyAxOS41OCAzIDIyIDUuNDIgMjIgOC41YzAgMy43OC0zLjQgNi44Ni04LjU1IDExLjU0TDEyIDIxLjM1eiIvPjwvc3ZnPg==&logoColor=white" alt="爱发电赞助" />
-</a>
-
-<br>
-<br>
-
-</div>
-
-## ⭐ Star History
-
-<div align="center">
-  <a href="https://www.star-history.com/#CookSleep/gpt_image_playground&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=CookSleep/gpt_image_playground&type=Date&theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=CookSleep/gpt_image_playground&type=Date" />
-      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=CookSleep/gpt_image_playground&type=Date" />
-    </picture>
-  </a>
-</div>
+This project is a renamed and extended continuation of the MIT-licensed `CookSleep/gpt_image_playground`; the original copyright notice is preserved in `LICENSE`. Thanks to CookSleep and the LINUX DO community for the foundation and feedback.

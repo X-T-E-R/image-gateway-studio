@@ -11,7 +11,7 @@ interface Props {
   onReuse: () => void
   onEditOutputs: () => void
   onDelete: () => void
-  onClick: (e: React.MouseEvent | React.TouchEvent) => void
+  onClick: (e: React.MouseEvent | React.TouchEvent | React.KeyboardEvent) => void
   isSelected?: boolean
 }
 
@@ -193,6 +193,7 @@ export default function TaskCard({
       ? 'bg-gray-500 dark:bg-gray-600'
       : 'bg-blue-500'
     : 'bg-gray-200 dark:bg-gray-700'
+  const taskLabel = `打开任务：${(task.prompt || '无提示词').slice(0, 80)}`
 
   const qualityDisplay = getParamDisplay(task, 'quality')
   const showQuality = task.params.quality !== 'auto' || qualityDisplay.isMismatch
@@ -237,7 +238,11 @@ export default function TaskCard({
             : isSelected
             ? 'border-blue-500 shadow-md ring-2 ring-blue-500/50'
             : 'border-gray-200 dark:border-white/[0.08] hover:border-gray-300 dark:hover:border-white/[0.18]'
-        }`}
+        } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-gray-950`}
+        role="button"
+        tabIndex={0}
+        aria-label={taskLabel}
+        aria-pressed={isSelected ? true : undefined}
         style={{
           transform: swipeOffset ? `translateX(${swipeOffset}px)` : undefined,
         }}
@@ -247,6 +252,12 @@ export default function TaskCard({
             e.stopPropagation()
             return
           }
+          onClick(e)
+        }}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return
+          if (e.key !== 'Enter' && e.key !== ' ') return
+          e.preventDefault()
           onClick(e)
         }}
         onTouchStart={handleTouchStart}
@@ -411,6 +422,22 @@ export default function TaskCard({
                   </span>
                 </span>
               )}
+              {task.gatewayGroupName && (
+                <span
+                  className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-500/10 text-sky-700 dark:text-sky-300 text-xs flex-shrink-0"
+                  title={`渠道：${task.gatewayGroupName}`}
+                >
+                  渠道：<span className="truncate max-w-[8rem]">{task.gatewayGroupName}</span>
+                </span>
+              )}
+              {task.promptTemplateName && (
+                <span
+                  className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-500/10 text-violet-700 dark:text-violet-300 text-xs flex-shrink-0"
+                  title={`模板：${task.promptTemplateName}`}
+                >
+                  模板：<span className="truncate max-w-[8rem]">{task.promptTemplateName}</span>
+                </span>
+              )}
               {/* Model */}
               {showModel && (
                 <span 
@@ -468,8 +495,9 @@ export default function TaskCard({
               {((task.status === 'error' && !isFalReconnecting) || settings.alwaysShowRetryButton) && (
                 <button
                   onClick={() => retryTask(task)}
-                  className="p-1.5 rounded-md hover:bg-blue-50 dark:hover:bg-blue-950/30 text-gray-400 hover:text-blue-500 transition"
+                  className="p-1.5 rounded-md hover:bg-blue-50 dark:hover:bg-blue-950/30 text-gray-400 hover:text-blue-500 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
                   title="重试任务"
+                  aria-label="重试任务"
                 >
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
@@ -484,8 +512,10 @@ export default function TaskCard({
                   task.isFavorite
                     ? 'text-yellow-400 hover:bg-yellow-50 dark:hover:bg-yellow-500/10'
                     : 'text-gray-400 hover:text-yellow-400 hover:bg-yellow-50 dark:hover:bg-yellow-500/10'
-                }`}
+                } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-yellow-500/50`}
                 title={task.isFavorite ? '取消收藏' : '收藏记录'}
+                aria-label={task.isFavorite ? '取消收藏' : '收藏记录'}
+                aria-pressed={Boolean(task.isFavorite)}
               >
                 <svg
                   className="w-4 h-4"
@@ -503,8 +533,9 @@ export default function TaskCard({
               </button>
               <button
                 onClick={onReuse}
-                className="p-1.5 rounded-md hover:bg-blue-50 dark:hover:bg-blue-950/30 text-gray-400 hover:text-blue-500 transition"
+                className="p-1.5 rounded-md hover:bg-blue-50 dark:hover:bg-blue-950/30 text-gray-400 hover:text-blue-500 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
                 title="复用配置"
+                aria-label="复用任务配置"
               >
                 <svg
                   className="w-4 h-4"
@@ -522,8 +553,9 @@ export default function TaskCard({
               </button>
               <button
                 onClick={onEditOutputs}
-                className="p-1.5 rounded-md hover:bg-green-50 dark:hover:bg-green-950/30 text-gray-400 hover:text-green-500 transition disabled:opacity-30"
+                className="p-1.5 rounded-md hover:bg-green-50 dark:hover:bg-green-950/30 text-gray-400 hover:text-green-500 transition disabled:opacity-30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-500/50"
                 title="编辑输出"
+                aria-label="编辑输出图片"
                 disabled={!task.outputImages?.length}
               >
                 <svg
@@ -542,8 +574,9 @@ export default function TaskCard({
               </button>
               <button
                 onClick={onDelete}
-                className="p-1.5 rounded-md hover:bg-red-50 dark:hover:bg-red-950/30 text-gray-400 hover:text-red-500 transition"
+                className="p-1.5 rounded-md hover:bg-red-50 dark:hover:bg-red-950/30 text-gray-400 hover:text-red-500 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/50"
                 title="删除记录"
+                aria-label="删除任务记录"
               >
                 <svg
                   className="w-4 h-4"

@@ -461,12 +461,15 @@ function LightboxInner({ src, imageId, maskPreviewSrc, onClose, showNav, current
   const zoomPercent = Math.round(s * 100)
 
   const navBtnClass =
-    'absolute top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 text-white hover:bg-black/60 transition-all z-10 backdrop-blur-sm'
+    'absolute top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 text-white hover:bg-black/60 transition-all z-10 backdrop-blur-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80'
 
   return (
     <div
       ref={containerRef}
       data-lightbox-root
+      role="dialog"
+      aria-modal="true"
+      aria-label={`图片预览${showNav ? `，第 ${currentIndex + 1} 张，共 ${total} 张` : ''}`}
       className="fixed inset-0 z-[60] flex items-center justify-center select-none"
       style={{ cursor: isZoomed ? (isDragging ? 'grabbing' : 'grab') : 'pointer' }}
       onClick={onClick}
@@ -505,6 +508,7 @@ function LightboxInner({ src, imageId, maskPreviewSrc, onClose, showNav, current
           <button
             className={`${navBtnClass} left-3 sm:left-5`}
             onClick={(e) => { e.stopPropagation(); goPrev() }}
+            aria-label="上一张图片"
           >
             <svg className="w-5 h-5 sm:w-6 sm:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
@@ -513,6 +517,7 @@ function LightboxInner({ src, imageId, maskPreviewSrc, onClose, showNav, current
           <button
             className={`${navBtnClass} right-3 sm:right-5`}
             onClick={(e) => { e.stopPropagation(); goNext() }}
+            aria-label="下一张图片"
           >
             <svg className="w-5 h-5 sm:w-6 sm:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />

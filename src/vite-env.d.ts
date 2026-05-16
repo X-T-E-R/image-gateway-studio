@@ -10,6 +10,9 @@ interface ImportMetaEnv {
   readonly VITE_ADMIN_API_URL?: string
   readonly VITE_DOCKER_DEPLOYMENT?: string
   readonly VITE_DOCKER_LEGACY_API_URL_USED?: string
+  readonly VITE_MANAGED_PUBLIC_MODE?: string
+  readonly VITE_PUBLIC_MANAGED?: string
+  readonly VITE_GPT_IMAGE_PLAYGROUND_PUBLIC_MANAGED?: string
 }
 
 interface ImportMeta {

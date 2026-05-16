@@ -1,7 +1,37 @@
+# Dependencies and generated outputs
 node_modules
 dist
+coverage
+.vite
+
+# Local runtime data and databases
+data
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+
+# Secrets and machine-local config
+.env
+.env.*
+!.env.example
+dev-proxy.config.json
+*.pem
+*.key
+*.crt
+
+# VCS, CI metadata, and private agent/Trellis state
 .git
 .gitignore
-*.md
-Dockerfile
-.dockerignore
+.github
+.trellis
+.agents
+.codex
+
+# Logs and editor/system noise
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.DS_Store
+Thumbs.db

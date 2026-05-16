@@ -17,11 +17,14 @@ import {
   importCustomProviderSettingsFromJson,
   isOpenAICompatibleProvider,
   mergeImportedSettings,
+  normalizeManagedPromptTemplates,
   normalizeCustomProviderDefinition,
   normalizeSettings,
   switchApiProfileProvider,
+  type NormalizedManagedPromptTemplate,
 } from '../lib/apiProfiles'
 import { copyTextToClipboard, getClipboardFailureMessage } from '../lib/clipboard'
+import { adminApi } from '../lib/adminApi'
 import type { ApiProfile, AppSettings, CustomProviderDefinition } from '../types'
 import { useCloseOnEscape } from '../hooks/useCloseOnEscape'
 import { usePreventBackgroundScroll } from '../hooks/usePreventBackgroundScroll'
@@ -46,7 +49,8 @@ const DEFAULT_COPY_IMPORT_URL_OPTIONS = {
 }
 
 type CopyImportUrlOptions = typeof DEFAULT_COPY_IMPORT_URL_OPTIONS
-type SettingsTab = 'general' | 'api' | 'data' | 'about'
+type SettingsTab = 'general' | 'api' | 'templates' | 'data' | 'about'
+type PromptTemplateItem = NormalizedManagedPromptTemplate
 
 function readCopyImportUrlOptions(): CopyImportUrlOptions {
   if (typeof window === 'undefined') return DEFAULT_COPY_IMPORT_URL_OPTIONS
@@ -285,6 +289,7 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
   const llmPromptTooltipTimerRef = useRef<number | null>(null)
   const settingsScrollBoundaryRef = useRef<HTMLDivElement>(null)
   const customProviderScrollBoundaryRef = useRef<HTMLDivElement>(null)
+  const templateRefreshOpenRef = useRef(false)
   
   const [draft, setDraft] = useState<AppSettings>(normalizeSettings(settings))
   const [timeoutInput, setTimeoutInput] = useState(String(getActiveApiProfile(settings).timeout))
@@ -299,6 +304,12 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
   const [duplicateProfileTooltipVisible, setDuplicateProfileTooltipVisible] = useState(false)
   const [llmPromptTooltipVisible, setLlmPromptTooltipVisible] = useState(false)
   const [activeTab, setActiveTab] = useState<SettingsTab>('general')
+  const [templateForm, setTemplateForm] = useState({ name: '', body: '{{prompt}}' })
+  const [selectedTemplatePanelId, setSelectedTemplatePanelId] = useState<string>('__new__')
+  const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null)
+  const [editingTemplateForm, setEditingTemplateForm] = useState({ name: '', body: '' })
+  const [templateBusy, setTemplateBusy] = useState(false)
+  const [templateError, setTemplateError] = useState<string | null>(null)
   const [exportConfig, setExportConfig] = useState(true)
   const [exportTasks, setExportTasks] = useState(true)
   const [importConfig, setImportConfig] = useState(true)
@@ -333,6 +344,10 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
   const activeProviderIsOpenAICompatible = isOpenAICompatibleProvider(draft, activeProfile.provider)
   const activeProviderUsesApiUrl = activeProviderIsOpenAICompatible || activeProfile.provider === 'fal'
   const activeCustomProvider = draft.customProviders.find((provider) => provider.id === activeProfile.provider)
+  const managedTemplates = normalizeManagedPromptTemplates(draft.managedPromptTemplates)
+  const sharedTemplates = managedTemplates.filter((template) => template.scope === 'shared')
+  const personalTemplates = managedTemplates.filter((template) => template.scope === 'user')
+  const selectedPersonalTemplate = personalTemplates.find((template) => template.id === selectedTemplatePanelId) ?? null
   const defaultProviderOrder = ['openai', 'fal', ...draft.customProviders.map(p => p.id)]
   const providerOrder = draft.providerOrder || defaultProviderOrder
 
@@ -371,7 +386,7 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
   const wasSettingsOpenRef = useRef(false)
 
   useEffect(() => {
-    if (hideApiSettings && activeTab === 'api') {
+    if ((hideApiSettings && activeTab === 'api') || (!hideApiSettings && activeTab === 'templates')) {
       setActiveTab('general')
     }
     if (hideApiSettings) {
@@ -509,6 +524,137 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
     setDraft(normalizedDraft)
     setSettings(normalizedDraft)
   }
+
+  const applyManagedTemplates = useCallback((templates: PromptTemplateItem[], preferredSelectedId?: string) => {
+    const normalizedTemplates = normalizeManagedPromptTemplates(templates)
+    const selectedPromptTemplateId =
+      preferredSelectedId && normalizedTemplates.some((template) => template.id === preferredSelectedId && template.enabled !== false)
+        ? preferredSelectedId
+        : draft.selectedPromptTemplateId && normalizedTemplates.some((template) => template.id === draft.selectedPromptTemplateId && template.enabled !== false)
+          ? draft.selectedPromptTemplateId
+          : ''
+    const nextDraft = normalizeSettings({
+      ...draft,
+      managedPromptTemplates: normalizedTemplates,
+      selectedPromptTemplateId,
+    })
+    setDraft(nextDraft)
+    setSettings(nextDraft)
+  }, [draft, setSettings])
+
+  const refreshManagedTemplates = useCallback(async () => {
+    if (!hideApiSettings) return
+    setTemplateBusy(true)
+    setTemplateError(null)
+    try {
+      const result = await adminApi.userTemplates()
+      applyManagedTemplates(result.templates)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setTemplateError(message)
+      showToast(message, 'error')
+    } finally {
+      setTemplateBusy(false)
+    }
+  }, [applyManagedTemplates, hideApiSettings, showToast])
+
+  useEffect(() => {
+    if (!showSettings || !hideApiSettings) {
+      templateRefreshOpenRef.current = false
+      return
+    }
+    if (templateRefreshOpenRef.current) return
+    templateRefreshOpenRef.current = true
+    void refreshManagedTemplates()
+  }, [hideApiSettings, refreshManagedTemplates, showSettings])
+
+  useEffect(() => {
+    if (selectedTemplatePanelId === '__new__') return
+    if (!personalTemplates.some((template) => template.id === selectedTemplatePanelId)) {
+      setSelectedTemplatePanelId('__new__')
+      setEditingTemplateId(null)
+      setEditingTemplateForm({ name: '', body: '' })
+      setTemplateError(null)
+    }
+  }, [personalTemplates, selectedTemplatePanelId])
+
+  const createPersonalTemplate = useCallback(async () => {
+    const name = templateForm.name.trim()
+    if (!name) return
+    setTemplateBusy(true)
+    setTemplateError(null)
+    try {
+      const result = await adminApi.createUserTemplate({ name, body: templateForm.body })
+      const refreshed = await adminApi.userTemplates()
+      applyManagedTemplates(refreshed.templates, result.template.id)
+      setSelectedTemplatePanelId(result.template.id)
+      setTemplateForm({ name: '', body: '{{prompt}}' })
+      showToast('个人模板已创建', 'success')
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setTemplateError(message)
+      showToast(message, 'error')
+    } finally {
+      setTemplateBusy(false)
+    }
+  }, [applyManagedTemplates, showToast, templateForm.body, templateForm.name])
+
+  const beginEditPersonalTemplate = useCallback((template: PromptTemplateItem) => {
+    if (template.scope !== 'user') return
+    setSelectedTemplatePanelId(template.id)
+    setEditingTemplateId(template.id)
+    setEditingTemplateForm({ name: template.name, body: template.body })
+    setTemplateError(null)
+  }, [])
+
+  const cancelEditPersonalTemplate = useCallback(() => {
+    setEditingTemplateId(null)
+    setEditingTemplateForm({ name: '', body: '' })
+    setTemplateError(null)
+  }, [])
+
+  const saveEditedPersonalTemplate = useCallback(async (template: PromptTemplateItem) => {
+    if (template.scope !== 'user') return
+    const name = editingTemplateForm.name.trim()
+    if (!name) {
+      setTemplateError('模板名称不能为空')
+      return
+    }
+    setTemplateBusy(true)
+    setTemplateError(null)
+    try {
+      await adminApi.updateUserTemplate(template.id, { name, body: editingTemplateForm.body })
+      const refreshed = await adminApi.userTemplates()
+      applyManagedTemplates(refreshed.templates, template.id)
+      cancelEditPersonalTemplate()
+      showToast('个人模板已更新', 'success')
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setTemplateError(message)
+      showToast(message, 'error')
+    } finally {
+      setTemplateBusy(false)
+    }
+  }, [applyManagedTemplates, cancelEditPersonalTemplate, editingTemplateForm.body, editingTemplateForm.name, showToast])
+
+  const deletePersonalTemplate = useCallback(async (template: PromptTemplateItem) => {
+    if (template.scope !== 'user') return
+    setTemplateBusy(true)
+    setTemplateError(null)
+    try {
+      await adminApi.deleteUserTemplate(template.id)
+      const refreshed = await adminApi.userTemplates()
+      applyManagedTemplates(refreshed.templates, draft.selectedPromptTemplateId === template.id ? '' : draft.selectedPromptTemplateId)
+      if (selectedTemplatePanelId === template.id) setSelectedTemplatePanelId('__new__')
+      showToast('个人模板已删除', 'success')
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setTemplateError(message)
+      showToast(message, 'error')
+    } finally {
+      setTemplateBusy(false)
+    }
+  }, [applyManagedTemplates, draft.selectedPromptTemplateId, selectedTemplatePanelId, showToast])
 
   const updateCopyImportUrlOptions = (patch: Partial<CopyImportUrlOptions>) => {
     setCopyImportUrlOptions((previous) => {
@@ -1092,6 +1238,20 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
                   <span className="mt-1 hidden text-xs leading-relaxed text-gray-500 dark:text-gray-400 sm:block">直连模式的服务地址、模型和密钥。</span>
                 </button>
               )}
+              {hideApiSettings && (
+                <button
+                  onClick={() => setActiveTab('templates')}
+                  className={`min-w-[150px] flex-shrink-0 rounded-2xl px-3 py-3 text-left transition-colors sm:min-w-0 ${activeTab === 'templates' ? 'bg-white text-blue-600 shadow-sm ring-1 ring-gray-100 dark:bg-white/[0.08] dark:text-blue-400 dark:ring-white/[0.06]' : 'text-gray-600 hover:bg-gray-100/80 dark:text-gray-400 dark:hover:bg-white/[0.04]'}`}
+                >
+                  <span className="flex items-center gap-2.5 text-sm font-semibold">
+                    <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6M7 4h7l3 3v13a2 2 0 01-2 2H7a2 2 0 01-2-2V6a2 2 0 012-2z" />
+                    </svg>
+                    提示词模板
+                  </span>
+                  <span className="mt-1 hidden text-xs leading-relaxed text-gray-500 dark:text-gray-400 sm:block">管理你的个人模板，查看共享模板。</span>
+                </button>
+              )}
               <button
                 onClick={() => setActiveTab('data')}
                 className={`min-w-[150px] flex-shrink-0 rounded-2xl px-3 py-3 text-left transition-colors sm:min-w-0 ${activeTab === 'data' ? 'bg-white text-blue-600 shadow-sm ring-1 ring-gray-100 dark:bg-white/[0.08] dark:text-blue-400 dark:ring-white/[0.06]' : 'text-gray-600 hover:bg-gray-100/80 dark:text-gray-400 dark:hover:bg-white/[0.04]'}`}
@@ -1126,12 +1286,14 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
                 <h4 className="text-sm font-bold text-gray-800 dark:text-gray-100">
                   {activeTab === 'general' && '个人偏好'}
                   {activeTab === 'api' && '连接配置'}
+                  {activeTab === 'templates' && '提示词模板'}
                   {activeTab === 'data' && '本地数据'}
                   {activeTab === 'about' && '帮助与关于'}
                 </h4>
                 <p className="mt-1 text-xs leading-relaxed text-gray-500 dark:text-gray-400">
                   {activeTab === 'general' && (hideApiSettings ? '这些设置只影响你的使用体验，不会改变管理员准备好的生成服务。' : '调整输入、任务复用和任务卡片展示方式。')}
                   {activeTab === 'api' && '用于静态或直连部署；登录托管服务时此区域会自动隐藏。'}
+                  {activeTab === 'templates' && '创建、编辑和删除你的个人模板；共享模板只在这里作为只读参考。'}
                   {activeTab === 'data' && '管理保存在当前浏览器内的配置、任务记录和图片。'}
                   {activeTab === 'about' && '查看项目链接、反馈入口和版本信息。'}
                 </p>
@@ -1231,6 +1393,195 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
                     开启后，即使任务成功生成，也会在任务卡片和详情页显示重试按钮。
                   </div>
                 </div>
+              </div>
+            )}
+
+            {hideApiSettings && activeTab === 'templates' && (
+              <div className="grid gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
+                <aside className="rounded-3xl border border-gray-100 bg-white p-3 shadow-sm dark:border-white/[0.06] dark:bg-white/[0.02]">
+                  <div className="mb-3 flex items-start justify-between gap-2 px-1">
+                    <div>
+                      <h4 className="text-sm font-bold text-gray-800 dark:text-gray-100">模板库</h4>
+                      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">个人模板可编辑，共享模板只读。</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={templateBusy}
+                      onClick={() => void refreshManagedTemplates()}
+                      className="shrink-0 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-200 dark:hover:bg-white/[0.08]"
+                    >
+                      刷新
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedTemplatePanelId('__new__')
+                      cancelEditPersonalTemplate()
+                    }}
+                    className={`mb-3 w-full rounded-2xl px-3 py-3 text-left text-sm font-semibold transition ${selectedTemplatePanelId === '__new__'
+                      ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-100 dark:bg-blue-500/10 dark:text-blue-300 dark:ring-blue-500/20'
+                      : 'bg-gray-50 text-gray-700 hover:bg-gray-100 dark:bg-white/[0.03] dark:text-gray-200 dark:hover:bg-white/[0.06]'}`}
+                  >
+                    + 新建个人模板
+                  </button>
+
+                  <div className="space-y-2">
+                    <div className="px-1 text-[11px] font-bold uppercase tracking-wide text-gray-400 dark:text-gray-500">我的模板</div>
+                    {personalTemplates.map((template) => {
+                      const selected = selectedTemplatePanelId === template.id
+                      return (
+                        <button
+                          key={template.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedTemplatePanelId(template.id)
+                            if (editingTemplateId !== template.id) cancelEditPersonalTemplate()
+                          }}
+                          className={`w-full rounded-2xl px-3 py-3 text-left transition ${selected
+                            ? 'bg-gray-900 text-white shadow-sm dark:bg-white dark:text-gray-950'
+                            : 'bg-gray-50 text-gray-700 hover:bg-gray-100 dark:bg-white/[0.03] dark:text-gray-200 dark:hover:bg-white/[0.06]'}`}
+                        >
+                          <div className="truncate text-sm font-semibold">{template.name}</div>
+                          <div className={`mt-1 line-clamp-2 text-xs ${selected ? 'text-white/70 dark:text-gray-600' : 'text-gray-500 dark:text-gray-400'}`}>
+                            {template.body || '空模板'}
+                          </div>
+                        </button>
+                      )
+                    })}
+                    {personalTemplates.length === 0 && (
+                      <div className="rounded-2xl bg-gray-50 px-3 py-3 text-sm text-gray-500 dark:bg-white/[0.04] dark:text-gray-400">还没有个人模板。</div>
+                    )}
+                  </div>
+
+                  <div className="mt-5 space-y-2 border-t border-gray-100 pt-4 dark:border-white/[0.06]">
+                    <div className="px-1 text-[11px] font-bold uppercase tracking-wide text-gray-400 dark:text-gray-500">共享模板（只读）</div>
+                    {sharedTemplates.map((template) => (
+                      <div key={template.id} className="rounded-2xl border border-gray-100 bg-gray-50/70 px-3 py-3 text-xs text-gray-600 dark:border-white/[0.06] dark:bg-white/[0.03] dark:text-gray-300">
+                        <div className="truncate font-semibold text-gray-800 dark:text-gray-100">{template.name}</div>
+                        <div className="mt-1 line-clamp-2 text-gray-500 dark:text-gray-400">{template.body || '空模板'}</div>
+                      </div>
+                    ))}
+                    {sharedTemplates.length === 0 && (
+                      <div className="rounded-2xl bg-gray-50 px-3 py-3 text-sm text-gray-500 dark:bg-white/[0.04] dark:text-gray-400">当前没有共享模板。</div>
+                    )}
+                  </div>
+                </aside>
+
+                <section className="rounded-3xl border border-gray-100 bg-white p-4 shadow-sm dark:border-white/[0.06] dark:bg-white/[0.02]">
+                  <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-bold text-gray-800 dark:text-gray-100">
+                        {selectedTemplatePanelId === '__new__' ? '新建个人模板' : selectedPersonalTemplate?.name ?? '模板详情'}
+                      </h4>
+                      <p className="mt-1 text-xs leading-relaxed text-gray-500 dark:text-gray-400">
+                        支持 <code className="rounded bg-gray-100 px-1 py-0.5 dark:bg-white/[0.06]">{'{{prompt}}'}</code>、{'{{size}}'}、{'{{ratio}}'}、{'{{quality}}'}、{'{{output_format}}'}、{'{{n}}'}；未包含 <code className="rounded bg-gray-100 px-1 py-0.5 dark:bg-white/[0.06]">{'{{prompt}}'}</code> 时会在提交时自动追加原始提示词。
+                      </p>
+                    </div>
+                    {selectedPersonalTemplate && editingTemplateId !== selectedPersonalTemplate.id && (
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={templateBusy}
+                          onClick={() => beginEditPersonalTemplate(selectedPersonalTemplate)}
+                          className="rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-200 dark:hover:bg-white/[0.08]"
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          disabled={templateBusy}
+                          onClick={() => void deletePersonalTemplate(selectedPersonalTemplate)}
+                          className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-600 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-500/20 dark:bg-red-500/10 dark:text-red-300 dark:hover:bg-red-500/15"
+                        >
+                          删除
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {selectedTemplatePanelId === '__new__' ? (
+                    <div className="space-y-3">
+                      <label className="block">
+                        <span className="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">模板名称</span>
+                        <input
+                          value={templateForm.name}
+                          onChange={(event) => setTemplateForm((form) => ({ ...form, name: event.target.value }))}
+                          placeholder="例如：电影感写实"
+                          className="w-full rounded-xl border border-gray-200/70 bg-white/70 px-3 py-2 text-sm text-gray-800 outline-none transition focus:border-blue-300 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-100 dark:focus:border-blue-500/60"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">模板内容</span>
+                        <textarea
+                          value={templateForm.body}
+                          rows={10}
+                          onChange={(event) => setTemplateForm((form) => ({ ...form, body: event.target.value }))}
+                          className="w-full resize-y rounded-xl border border-gray-200/70 bg-white/70 px-3 py-2 font-mono text-sm leading-relaxed text-gray-800 outline-none transition focus:border-blue-300 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-100 dark:focus:border-blue-500/60"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={templateBusy || !templateForm.name.trim()}
+                        onClick={() => void createPersonalTemplate()}
+                        className="rounded-xl bg-blue-500 px-4 py-2 text-sm font-medium text-white shadow-sm shadow-blue-500/20 transition hover:bg-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        新增个人模板
+                      </button>
+                    </div>
+                  ) : selectedPersonalTemplate && editingTemplateId === selectedPersonalTemplate.id ? (
+                    <div className="space-y-3">
+                      <label className="block">
+                        <span className="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">模板名称</span>
+                        <input
+                          value={editingTemplateForm.name}
+                          onChange={(event) => setEditingTemplateForm((form) => ({ ...form, name: event.target.value }))}
+                          className="w-full rounded-xl border border-gray-200/70 bg-white/80 px-3 py-2 text-sm text-gray-800 outline-none transition focus:border-blue-300 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-100 dark:focus:border-blue-500/60"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">模板内容</span>
+                        <textarea
+                          value={editingTemplateForm.body}
+                          rows={10}
+                          onChange={(event) => setEditingTemplateForm((form) => ({ ...form, body: event.target.value }))}
+                          className="w-full resize-y rounded-xl border border-gray-200/70 bg-white/80 px-3 py-2 font-mono text-sm leading-relaxed text-gray-800 outline-none transition focus:border-blue-300 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-100 dark:focus:border-blue-500/60"
+                        />
+                      </label>
+                      <div className="flex flex-wrap justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={templateBusy}
+                          onClick={cancelEditPersonalTemplate}
+                          className="rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-200 dark:hover:bg-white/[0.08]"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={templateBusy || !editingTemplateForm.name.trim()}
+                          onClick={() => void saveEditedPersonalTemplate(selectedPersonalTemplate)}
+                          className="rounded-xl bg-blue-500 px-3 py-2 text-xs font-medium text-white shadow-sm shadow-blue-500/20 transition hover:bg-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          保存修改
+                        </button>
+                      </div>
+                    </div>
+                  ) : selectedPersonalTemplate ? (
+                    <div className="rounded-2xl bg-gray-50/80 p-4 dark:bg-white/[0.03]">
+                      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+                        <span className="rounded-full bg-white px-2 py-1 dark:bg-white/[0.06]">{selectedPersonalTemplate.enabled ? '启用' : '停用'}</span>
+                        <span>个人模板</span>
+                      </div>
+                      <pre className="max-h-[360px] overflow-auto whitespace-pre-wrap rounded-2xl bg-white p-3 font-mono text-xs leading-relaxed text-gray-600 dark:bg-white/[0.04] dark:text-gray-300">{selectedPersonalTemplate.body || '空模板'}</pre>
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl bg-gray-50 px-4 py-8 text-center text-sm text-gray-500 dark:bg-white/[0.04] dark:text-gray-400">请选择一个个人模板，或新建模板。</div>
+                  )}
+
+                  {templateError && <div className="mt-4 rounded-xl bg-red-50 px-3 py-2 text-xs text-red-600 dark:bg-red-500/10 dark:text-red-300">{templateError}</div>}
+                </section>
               </div>
             )}
             
@@ -1757,7 +2108,7 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
             {activeTab === 'about' && (
               <div className="flex h-full min-h-[300px] flex-col items-center justify-center pb-8 px-6">
                 <a
-                  href="https://github.com/CookSleep/gpt_image_playground"
+                  href="https://github.com/X-T-E-R/image-gateway-studio"
                   target="_blank"
                   rel="noopener noreferrer"
                   className="group flex flex-col items-center outline-none"
@@ -1765,9 +2116,9 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
                   <div className="mb-5 flex h-[88px] w-[88px] items-center justify-center rounded-full border border-gray-200/80 bg-gray-50/50 text-gray-800 transition-colors group-hover:bg-gray-100 dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-gray-100 dark:group-hover:bg-white/[0.06]">
                     <GithubIcon className="h-11 w-11" />
                   </div>
-                  <h4 className="text-[17px] font-bold text-gray-800 dark:text-gray-100">GPT Image Playground</h4>
+                  <h4 className="text-[17px] font-bold text-gray-800 dark:text-gray-100">Image Gateway Studio</h4>
                   <p className="mt-1.5 text-[13px] text-gray-500 transition-colors group-hover:text-gray-700 dark:text-gray-400 dark:group-hover:text-gray-300">
-                    @CookSleep
+                    @X-T-E-R
                   </p>
                 </a>
                 
@@ -1777,7 +2128,7 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
 
                 <div className="flex flex-wrap items-center justify-center gap-3">
                   <a
-                    href="https://github.com/CookSleep/gpt_image_playground/issues"
+                    href="https://github.com/X-T-E-R/image-gateway-studio/issues"
                     target="_blank"
                     rel="noopener noreferrer"
                     className="flex items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-gray-100/80 px-5 py-2.5 text-sm font-medium text-gray-700 transition-all hover:bg-gray-200 hover:text-gray-900 dark:bg-white/[0.06] dark:text-gray-300 dark:hover:bg-white/[0.1] dark:hover:text-white"
@@ -1788,7 +2139,7 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
                     反馈问题
                   </a>
                   <a
-                    href="https://www.ifdian.net/a/cooksleep"
+                    href="https://github.com/X-T-E-R/image-gateway-studio"
                     target="_blank"
                     rel="noopener noreferrer"
                     className="flex items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-gray-100/80 px-5 py-2.5 text-sm font-medium text-gray-700 transition-all hover:bg-gray-200 hover:text-gray-900 dark:bg-white/[0.06] dark:text-gray-300 dark:hover:bg-white/[0.1] dark:hover:text-white"
@@ -1796,7 +2147,7 @@ export default function SettingsModal({ hideApiSettings = false }: { hideApiSett
                     <svg className="h-4 w-4 opacity-70" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z" />
                     </svg>
-                    赞助作者
+                    访问项目
                   </a>
                 </div>
               </div>

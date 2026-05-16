@@ -15,6 +15,7 @@ export interface CallApiOptions {
   params: TaskParams
   /** 输入图片的 data URL 列表 */
   inputImageDataUrls: string[]
+  managedGatewayGroupId?: string
   maskDataUrl?: string
   onFalRequestEnqueued?: (request: { requestId: string; endpoint: string }) => void
   onCustomTaskEnqueued?: (task: { taskId: string }) => void
@@ -152,6 +153,15 @@ export async function getApiErrorMessage(response: Response): Promise<string> {
     else if (Array.isArray(errJson.detail)) errorMsg = errJson.detail.map((item: unknown) => typeof item === 'string' ? item : JSON.stringify(item)).join('\n')
     else if (typeof errJson.error === 'string') errorMsg = errJson.error
     else if (errJson.message) errorMsg = errJson.message
+    const hint = typeof errJson.hint === 'string' ? errJson.hint.trim() : ''
+    const requestId = typeof errJson.requestId === 'string'
+      ? errJson.requestId.trim()
+      : response.headers.get('x-gateway-request-id')?.trim() || ''
+    const details = [
+      hint && !errorMsg.includes(hint) ? hint : '',
+      requestId ? `请求 ID：${requestId}` : '',
+    ].filter(Boolean)
+    if (details.length) errorMsg = [errorMsg, ...details].join('\n')
   } catch {
     try {
       errorMsg = await response.text()

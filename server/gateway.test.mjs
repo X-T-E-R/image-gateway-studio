@@ -7,29 +7,47 @@ import { join } from 'node:path'
 import {
   createProvider,
   createProviderKey,
+  createProviderKeysBatch,
+  createGroup,
   createGatewayJob,
   createUser,
+  getDefaultRegistrationGroupIds,
+  getGatewayProfileHint,
   getGatewayQueueSnapshot,
+  listAllowedGroupsForUser,
   listProviders,
   openDatabase,
+  setDefaultRegistrationGroupIds,
+  setUserGroups,
   updateGatewayQueueSettings,
   updateProvider,
   updateProviderKey,
 } from './db.mjs'
-import { proxyGatewayRequest } from './gateway.mjs'
+import { deriveAspectRatio, proxyGatewayRequest } from './gateway.mjs'
 import { gatewayDebugLog } from './gatewayDiagnostics.mjs'
 
 const originalGatewayDebug = process.env.GATEWAY_DEBUG
 
-function request() {
+function request(headers = {}) {
   return {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
   }
 }
 
 function body(payload = { prompt: 'test', n: 1 }) {
   return Buffer.from(JSON.stringify(payload))
+}
+
+function multipartBody(boundary, fields) {
+  const chunks = []
+  for (const [name, value] of fields) {
+    chunks.push(`--${boundary}\r\n`)
+    chunks.push(`Content-Disposition: form-data; name="${name}"\r\n\r\n`)
+    chunks.push(`${value}\r\n`)
+  }
+  chunks.push(`--${boundary}--\r\n`)
+  return Buffer.from(chunks.join(''), 'utf8')
 }
 
 function sseResponse(events) {
@@ -144,6 +162,64 @@ afterEach(() => {
 })
 
 describe('managed gateway queue and concurrency', () => {
+  it('reserves quota units from multipart edit n field', async () => {
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Multipart Provider',
+      baseUrl: 'https://upstream.test/v1',
+      apiMode: 'images',
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-multipart' })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })))
+
+    const boundary = `test-boundary-${crypto.randomUUID()}`
+    const result = await proxyGatewayRequest(
+      db,
+      request({ 'content-type': `multipart/form-data; boundary=${boundary}` }),
+      multipartBody(boundary, [['prompt', 'edit this'], ['n', '3']]),
+      user,
+      'images/edits',
+    )
+
+    expect(result.status).toBe(200)
+    expect(db.prepare('SELECT quota_used FROM users WHERE id = ?').get(user.id).quota_used).toBe(3)
+    expect(db.prepare('SELECT units FROM gateway_jobs ORDER BY queued_at DESC LIMIT 1').get().units).toBe(3)
+  })
+
+  it('persists classified upstream HTTP errors instead of raw provider bodies', async () => {
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Failing Provider',
+      baseUrl: 'https://upstream.test/v1',
+      apiMode: 'images',
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-real-secret-value' })
+    const rawBody = JSON.stringify({
+      error: 'bad request',
+      prompt: 'private prompt should not persist',
+      api_key: 'sk-leaked-provider-key-123456',
+      image: `data:image/png;base64,${'a'.repeat(160)}`,
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(rawBody, {
+      status: 400,
+      headers: { 'content-type': 'application/json' },
+    })))
+
+    const result = await proxyGatewayRequest(db, request(), body({ prompt: 'private prompt', n: 2 }), user, 'images/generations')
+
+    expect(result.status).toBe(400)
+    const usage = db.prepare('SELECT error FROM usage_events ORDER BY created_at DESC LIMIT 1').get()
+    const job = db.prepare('SELECT error FROM gateway_jobs ORDER BY queued_at DESC LIMIT 1').get()
+    expect(usage.error).toBe('upstream_http_400')
+    expect(job.error).toBe('upstream_http_400')
+    expect(JSON.stringify([usage, job])).not.toContain('private prompt')
+    expect(JSON.stringify([usage, job])).not.toContain('sk-leaked-provider-key')
+    expect(JSON.stringify([usage, job])).not.toContain('data:image')
+  })
+
   it('serializes provider and key concurrency fields', () => {
     const { db } = createGatewayFixture()
     const provider = createProvider(db, {
@@ -152,6 +228,7 @@ describe('managed gateway queue and concurrency', () => {
       maxConcurrentRequests: 2,
       forceResponsesStream: true,
       responsesStreamPartialImages: 5,
+      appendSizeToPrompt: true,
     })
     const key = createProviderKey(db, provider.id, {
       name: 'Key',
@@ -162,17 +239,20 @@ describe('managed gateway queue and concurrency', () => {
     expect(provider.maxConcurrentRequests).toBe(2)
     expect(provider.forceResponsesStream).toBe(true)
     expect(provider.responsesStreamPartialImages).toBe(3)
+    expect(provider.appendSizeToPrompt).toBe(true)
     expect(key.maxConcurrentRequests).toBe(3)
 
     const updatedProvider = updateProvider(db, provider.id, {
       maxConcurrentRequests: 0,
       forceResponsesStream: false,
       responsesStreamPartialImages: -1,
+      appendSizeToPrompt: false,
     })
     const updatedKey = updateProviderKey(db, key.id, { maxConcurrentRequests: 0 })
     expect(updatedProvider.maxConcurrentRequests).toBe(1)
     expect(updatedProvider.forceResponsesStream).toBe(false)
     expect(updatedProvider.responsesStreamPartialImages).toBe(0)
+    expect(updatedProvider.appendSizeToPrompt).toBe(false)
     expect(updatedKey.maxConcurrentRequests).toBe(1)
 
     const listed = listProviders(db)
@@ -180,6 +260,7 @@ describe('managed gateway queue and concurrency', () => {
       maxConcurrentRequests: 1,
       forceResponsesStream: false,
       responsesStreamPartialImages: 0,
+      appendSizeToPrompt: false,
     })
     expect(listed[0].keys[0]).toMatchObject({ maxConcurrentRequests: 1 })
   })
@@ -216,6 +297,10 @@ describe('managed gateway queue and concurrency', () => {
     expect(result.headers['content-type']).toBe('application/json')
     expect(calls).toHaveLength(1)
     expect(calls[0].headers.accept).toBe('text/event-stream')
+    expect(calls[0].headers['chatgpt-account-id']).toBe('')
+    expect(calls[0].headers.version).toBe('0.122.0')
+    expect(calls[0].headers.originator).toBe('codex_cli_rs')
+    expect(calls[0].headers.session_id).toMatch(/^gpt-playground-/)
     const upstreamBody = JSON.parse(Buffer.from(calls[0].body).toString('utf8'))
     expect(upstreamBody).toMatchObject({
       model: 'gpt-image-provider',
@@ -369,6 +454,257 @@ describe('managed gateway queue and concurrency', () => {
     expect(result.status).toBe(200)
     expect(calls[0].headers.accept).toBeUndefined()
     expect(JSON.parse(Buffer.from(calls[0].body).toString('utf8')).stream).toBeUndefined()
+  })
+
+  it('routes ordinary users only through the selected assigned group', async () => {
+    const { db, user } = createGatewayFixture()
+    const groupA = createGroup(db, { name: 'A' })
+    const groupB = createGroup(db, { name: 'B' })
+    const providerA = createProvider(db, {
+      name: 'Provider A',
+      baseUrl: 'https://a-upstream.test/v1',
+      groupIds: [groupA.id],
+    })
+    const providerB = createProvider(db, {
+      name: 'Provider B',
+      baseUrl: 'https://b-upstream.test/v1',
+      groupIds: [groupB.id],
+    })
+    createProviderKey(db, providerA.id, { name: 'Key A', secret: 'sk-a' })
+    createProviderKey(db, providerB.id, { name: 'Key B', secret: 'sk-b' })
+    setUserGroups(db, user.id, [groupB.id], groupB.id)
+
+    const urls = []
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      urls.push(url)
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }))
+
+    const result = await proxyGatewayRequest(db, request({ 'x-provider-group-id': groupB.id }), body({ prompt: 'test' }), user, 'images/generations')
+    expect(result.status).toBe(200)
+    expect(urls[0]).toBe('https://b-upstream.test/v1/images/generations')
+
+    await expect(proxyGatewayRequest(db, request({ 'x-provider-group-id': groupA.id }), body({ prompt: 'test' }), user, 'images/generations'))
+      .rejects.toMatchObject({ status: 403 })
+  })
+
+  it('exposes safe group-specific gateway profile hints for selected group routing', () => {
+    const { db, user } = createGatewayFixture()
+    const imagesGroup = createGroup(db, { name: 'Images' })
+    const responsesGroup = createGroup(db, { name: 'Responses' })
+    const emptyGroup = createGroup(db, { name: 'Empty' })
+    const imagesProvider = createProvider(db, {
+      name: 'Images Provider',
+      baseUrl: 'https://images-upstream.test/v1',
+      apiMode: 'images',
+      model: 'image-model',
+      groupIds: [imagesGroup.id],
+      priority: 1,
+    })
+    const responsesProvider = createProvider(db, {
+      name: 'Responses Provider',
+      baseUrl: 'https://responses-upstream.test/v1',
+      apiMode: 'responses',
+      model: 'responses-model',
+      groupIds: [responsesGroup.id],
+      priority: 100,
+    })
+    createProviderKey(db, imagesProvider.id, { name: 'Images Key', secret: 'sk-images' })
+    createProviderKey(db, responsesProvider.id, { name: 'Responses Key', secret: 'sk-responses' })
+    setUserGroups(db, user.id, [responsesGroup.id, emptyGroup.id], responsesGroup.id)
+
+    expect(getGatewayProfileHint(db)).toMatchObject({ apiMode: 'images', model: 'image-model' })
+    expect(getGatewayProfileHint(db, { groupId: responsesGroup.id })).toMatchObject({ apiMode: 'responses', model: 'responses-model' })
+    expect(getGatewayProfileHint(db, { groupId: emptyGroup.id, allowMissing: true })).toBeNull()
+    expect(listAllowedGroupsForUser(db, user)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: responsesGroup.id,
+        gatewayProfile: expect.objectContaining({ apiMode: 'responses', model: 'responses-model' }),
+      }),
+      expect.objectContaining({
+        id: emptyGroup.id,
+      }),
+    ]))
+    expect(listAllowedGroupsForUser(db, user)).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: emptyGroup.id,
+        gatewayProfile: expect.anything(),
+      }),
+    ]))
+  })
+
+  it('applies default registration groups and batch key creation', () => {
+    const db = openDatabase(':memory:')
+    const group = createGroup(db, { name: 'Default' })
+    expect(setDefaultRegistrationGroupIds(db, [group.id])).toEqual([group.id])
+    const user = createUser(db, {
+      email: `new-${crypto.randomUUID()}@example.com`,
+      name: 'New User',
+      role: 'user',
+      quotaLimit: null,
+    })
+    const memberships = db.prepare('SELECT group_id, is_default FROM user_group_members WHERE user_id = ?').all(user.id)
+    expect(memberships).toEqual([{ group_id: group.id, is_default: 1 }])
+    expect(getDefaultRegistrationGroupIds(db)).toEqual([group.id])
+
+    const provider = createProvider(db, { name: 'Provider', baseUrl: 'https://upstream.test/v1' })
+    const keys = createProviderKeysBatch(db, provider.id, { secrets: 'sk-one\n\nsk-two', maxConcurrentRequests: 2 })
+    expect(keys).toHaveLength(2)
+    expect(keys.map((key) => key.secretPreview)).toEqual(['••••', '••••'])
+    expect(listProviders(db)[0].keys.map((key) => key.name)).toEqual(['Key 1', 'Key 2'])
+  })
+
+  it('appends provider size and ratio instructions to Images and Responses prompts', async () => {
+    expect(deriveAspectRatio('1536x1024')).toBe('3:2')
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Prompt Provider',
+      baseUrl: 'https://upstream.test/v1',
+      apiMode: 'both',
+      appendSizeToPrompt: true,
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-prompt' })
+
+    const bodies = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      bodies.push(Buffer.from(init.body).toString('utf8'))
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }))
+
+    await proxyGatewayRequest(db, request(), body({ prompt: 'draw', size: '1536x1024' }), user, 'images/generations')
+    expect(JSON.parse(bodies[0]).prompt).toContain('Output size instruction: use size 1536x1024 and aspect ratio 3:2.')
+
+    await proxyGatewayRequest(db, request(), body({
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'draw' }] }],
+      tools: [{ type: 'image_generation', size: '1024x1024' }],
+    }), user, 'responses')
+    const responseBody = JSON.parse(bodies[1])
+    expect(responseBody.input[0].content[0].text).toContain('Output size instruction: use size 1024x1024 and aspect ratio 1:1.')
+  })
+
+  it('does not forward browser-ish or custom inbound headers upstream', async () => {
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Header Provider',
+      baseUrl: 'https://upstream.test/v1',
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-header-filter' })
+
+    const calls = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      calls.push(init)
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }))
+
+    const result = await proxyGatewayRequest(db, request({
+      accept: 'application/json, text/plain, */*',
+      'accept-language': 'zh-CN,zh;q=0.9',
+      cookie: 'sid=secret-session',
+      origin: 'https://playground.example',
+      referer: 'https://playground.example/app',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-site': 'same-origin',
+      'x-custom-debug': 'should-not-leak',
+    }), body({ prompt: 'test' }), user, 'images/generations')
+
+    expect(result.status).toBe(200)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].headers).toEqual({
+      authorization: 'Bearer sk-header-filter',
+      'content-type': 'application/json',
+    })
+  })
+
+  it('preserves multipart content-type boundaries without forwarding unrelated headers', async () => {
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Multipart Provider',
+      baseUrl: 'https://upstream.test/v1',
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-multipart' })
+
+    const calls = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      calls.push(init)
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }))
+
+    const result = await proxyGatewayRequest(db, request({
+      'content-type': 'multipart/form-data; boundary=----test-boundary',
+      'accept-language': 'zh-CN',
+      'x-custom-debug': 'should-not-leak',
+    }), Buffer.from('------test-boundary--'), user, 'images/edits')
+
+    expect(result.status).toBe(200)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].headers).toEqual({
+      authorization: 'Bearer sk-multipart',
+      'content-type': 'multipart/form-data; boundary=----test-boundary',
+    })
+  })
+
+  it('appends provider size and ratio instructions to multipart image prompts without forwarding unrelated headers', async () => {
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Multipart Prompt Provider',
+      baseUrl: 'https://upstream.test/v1',
+      appendSizeToPrompt: true,
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-multipart-prompt' })
+
+    const boundary = '----test-boundary'
+    const multipartBody = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="prompt"',
+      '',
+      'draw',
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="size"',
+      '',
+      '1536x1024',
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="image"; filename="image.bin"',
+      'Content-Type: application/octet-stream',
+      '',
+      'binary-draw-content',
+      `--${boundary}--`,
+      '',
+    ].join('\r\n')
+    const calls = []
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+      calls.push(init)
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }))
+
+    const result = await proxyGatewayRequest(db, request({
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+      'x-custom-debug': 'should-not-leak',
+    }), Buffer.from(multipartBody, 'latin1'), user, 'images/edits')
+
+    expect(result.status).toBe(200)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].headers).toEqual({
+      authorization: 'Bearer sk-multipart-prompt',
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+    })
+    const upstreamBody = Buffer.from(calls[0].body).toString('latin1')
+    expect(upstreamBody).toContain('draw\n\nOutput size instruction: use size 1536x1024 and aspect ratio 3:2.')
+    expect(upstreamBody).toContain('binary-draw-content')
   })
 
   it('uses another eligible key when one key is saturated', async () => {
@@ -604,6 +940,100 @@ describe('managed gateway queue and concurrency', () => {
     })
   })
 
+  it('logs safe nested fetch cause diagnostics without leaking request secrets', async () => {
+    process.env.GATEWAY_DEBUG = '1'
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Provider',
+      baseUrl: 'https://upstream.test/v1',
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-sensitive-nested-secret' })
+
+    const cause = new Error('socket closed before headers')
+    cause.code = 'UND_ERR_SOCKET'
+    const error = new TypeError('fetch failed', { cause })
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      throw error
+    }))
+
+    await expect(proxyGatewayRequest(db, request(), body(), user, 'images/generations')).resolves.toMatchObject({
+      status: 502,
+    })
+
+    const rawLogs = consoleError.mock.calls.map(([line]) => line).join('\n')
+    expect(rawLogs).not.toContain('sk-sensitive-nested-secret')
+    const logs = parseGatewayLogs(consoleError)
+    expect(logs).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        event: 'gateway.upstream.error',
+        abortSource: 'upstream_fetch_error',
+        headerReceived: false,
+        errorName: 'TypeError',
+        errorMessage: 'fetch failed',
+        cause: expect.objectContaining({
+          errorName: 'Error',
+          errorMessage: 'socket closed before headers',
+          errorCode: 'UND_ERR_SOCKET',
+        }),
+      }),
+    ]))
+  })
+
+  it('returns a request id and safe hint for suspected 60s upstream idle disconnects', async () => {
+    process.env.GATEWAY_DEBUG = '1'
+    vi.useFakeTimers()
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db, user } = createGatewayFixture()
+    const provider = createProvider(db, {
+      name: 'Idle Provider',
+      baseUrl: 'https://idle-upstream.test/v1',
+      timeout: 600,
+    })
+    createProviderKey(db, provider.id, { name: 'Key', secret: 'sk-sensitive-idle-secret' })
+
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => new Promise((_resolve, reject) => {
+      const timer = setTimeout(() => reject(new TypeError('fetch failed')), 64_000)
+      init.signal.addEventListener('abort', () => {
+        clearTimeout(timer)
+        reject(init.signal.reason)
+      }, { once: true })
+    })))
+
+    const result = proxyGatewayRequest(db, request(), body(), user, 'images/generations', { requestId: 'gw_idle_test' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetch).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(64_000)
+    const response = await result
+    expect(response.status).toBe(502)
+    const json = JSON.parse(response.body.toString('utf8'))
+    expect(json).toMatchObject({
+      error: 'Upstream request failed',
+      code: 'upstream_idle_disconnect_suspected',
+      requestId: 'gw_idle_test',
+    })
+    expect(json.hint).toContain('约 60 秒')
+    expect(json.hint).not.toContain('sk-sensitive-idle-secret')
+
+    const rawLogs = consoleError.mock.calls.map(([line]) => line).join('\n')
+    expect(rawLogs).not.toContain('sk-sensitive-idle-secret')
+    const logs = parseGatewayLogs(consoleError)
+    expect(logs).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        event: 'gateway.upstream.error',
+        abortSource: 'upstream_fetch_error',
+        headerReceived: false,
+        disconnectHintCode: 'upstream_idle_disconnect_suspected',
+      }),
+      expect.objectContaining({
+        event: 'gateway.job.failure',
+        resultClass: 'upstream_fetch_error',
+      }),
+    ]))
+  })
+
   it('logs provider timeout diagnostics without leaking key secrets', async () => {
     process.env.GATEWAY_DEBUG = '1'
     vi.useFakeTimers()
@@ -724,6 +1154,20 @@ describe('managed gateway queue and concurrency', () => {
       const cookie = bootstrap.headers['set-cookie']?.[0]
       expect(cookie).toContain('gip_session=')
 
+      const responsesGroup = await requestJson(`${baseUrl}/api/admin/groups`, {
+        method: 'POST',
+        headers: { cookie },
+        json: { name: 'Responses Group' },
+      })
+      expect(responsesGroup.status).toBe(201)
+
+      const emptyGroup = await requestJson(`${baseUrl}/api/admin/groups`, {
+        method: 'POST',
+        headers: { cookie },
+        json: { name: 'Empty Group' },
+      })
+      expect(emptyGroup.status).toBe(201)
+
       const created = await requestJson(`${baseUrl}/api/admin/providers`, {
         method: 'POST',
         headers: { cookie },
@@ -733,6 +1177,7 @@ describe('managed gateway queue and concurrency', () => {
           apiMode: 'both',
           forceResponsesStream: true,
           responsesStreamPartialImages: 5,
+          groupIds: [responsesGroup.data.group.id],
         },
       })
       expect(created.status).toBe(201)
@@ -760,6 +1205,13 @@ describe('managed gateway queue and concurrency', () => {
         apiMode: 'responses',
         model: 'gpt-image-2',
       })
+      expect(meWithStreamingProvider.data.gatewayProfilesByGroup).toMatchObject({
+        [responsesGroup.data.group.id]: expect.objectContaining({
+          apiMode: 'responses',
+          model: 'gpt-image-2',
+        }),
+      })
+      expect(meWithStreamingProvider.data.gatewayProfilesByGroup).not.toHaveProperty(emptyGroup.data.group.id)
 
       const updated = await requestJson(`${baseUrl}/api/admin/providers/${created.data.provider.id}`, {
         method: 'PUT',
@@ -767,6 +1219,7 @@ describe('managed gateway queue and concurrency', () => {
         json: {
           forceResponsesStream: false,
           responsesStreamPartialImages: 1,
+          groupIds: [responsesGroup.data.group.id],
         },
       })
       expect(updated.status).toBe(200)
@@ -781,6 +1234,11 @@ describe('managed gateway queue and concurrency', () => {
       expect(meAfterDisablingStreaming.status).toBe(200)
       expect(meAfterDisablingStreaming.data.gatewayProfile).toMatchObject({
         apiMode: 'images',
+      })
+      expect(meAfterDisablingStreaming.data.gatewayProfilesByGroup).toMatchObject({
+        [responsesGroup.data.group.id]: expect.objectContaining({
+          apiMode: 'images',
+        }),
       })
 
       const listed = await requestJson(`${baseUrl}/api/admin/providers`, {

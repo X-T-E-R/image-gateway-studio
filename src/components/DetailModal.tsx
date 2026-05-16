@@ -195,6 +195,9 @@ export default function DetailModal() {
   const isFalReconnecting = task.status === 'error' && task.falRecoverable
   const isCustomReconnecting = task.status === 'error' && task.customRecoverable
   const rawImageUrls = task.rawImageUrls ?? []
+  const originalPrompt = task.rawPrompt ?? task.sourcePrompt ?? ''
+  const submittedPrompt = task.submittedPrompt ?? task.prompt
+  const showOriginalPrompt = Boolean(originalPrompt && originalPrompt.trim() !== submittedPrompt.trim())
 
   const formatTime = (ts: number | null) => {
     if (!ts) return ''
@@ -544,7 +547,7 @@ export default function DetailModal() {
               <h3 className="text-xs font-medium text-gray-400 dark:text-gray-500 uppercase tracking-wider">
                 输入内容
               </h3>
-              {task.prompt && (
+              {submittedPrompt && (
                 <button
                   onClick={handleCopyPrompt}
                   className="p-1 rounded text-gray-400 hover:bg-gray-100 dark:text-gray-500 dark:hover:bg-white/[0.06] transition"
@@ -568,8 +571,20 @@ export default function DetailModal() {
                 </span>
               )}
             </div>
+            {(task.promptTemplateName || task.gatewayGroupName) && (
+              <div className="mb-3 flex flex-wrap gap-1.5">
+                {task.gatewayGroupName && <span className="rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium text-sky-700 dark:bg-sky-400/10 dark:text-sky-200">渠道：{task.gatewayGroupName}</span>}
+                {task.promptTemplateName && <span className="rounded-full bg-violet-50 px-2 py-1 text-[11px] font-medium text-violet-700 dark:bg-violet-400/10 dark:text-violet-200">模板：{task.promptTemplateName}</span>}
+              </div>
+            )}
+            {showOriginalPrompt && (
+              <div className="mb-4 rounded-xl border border-gray-200/70 bg-gray-50/70 p-3 dark:border-white/[0.08] dark:bg-white/[0.04]">
+                <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-400 dark:text-gray-500">原始输入</div>
+                <p className="whitespace-pre-wrap text-sm leading-relaxed text-gray-700 dark:text-gray-300">{originalPrompt}</p>
+              </div>
+            )}
             <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed whitespace-pre-wrap mb-4">
-              {task.prompt || '(无提示词)'}
+              {submittedPrompt || '(无提示词)'}
             </p>
             {showRevisedPrompt && currentRevisedPrompt && (
               <div className="mb-4">

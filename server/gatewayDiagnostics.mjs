@@ -12,18 +12,59 @@ export function gatewayElapsedMs(startedAt) {
   return Math.max(0, Date.now() - startedAt)
 }
 
+function cleanDiagnosticText(value) {
+  if (value === undefined || value === null) return undefined
+  const text = String(value)
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, '[redacted-api-key]')
+    .replace(/\b[A-Za-z0-9+/]{160,}={0,2}\b/g, '[redacted-long-token]')
+  return text.length > 500 ? `${text.slice(0, 500)}...` : text
+}
+
+function errorCode(error) {
+  return typeof error === 'object' && error ? cleanDiagnosticText(error.code) : undefined
+}
+
+function safeErrorCause(error, depth = 0) {
+  if (!error || depth > 1) return undefined
+  const cause = typeof error === 'object' && error ? error.cause : undefined
+  if (!cause) return undefined
+  if (cause instanceof Error) {
+    return {
+      errorName: cleanDiagnosticText(cause.name),
+      errorMessage: cleanDiagnosticText(cause.message),
+      errorCode: errorCode(cause),
+      cause: safeErrorCause(cause, depth + 1),
+    }
+  }
+  if (typeof cause === 'object') {
+    return {
+      errorName: cleanDiagnosticText(cause.name),
+      errorMessage: cleanDiagnosticText(cause.message),
+      errorCode: errorCode(cause),
+      cause: safeErrorCause(cause, depth + 1),
+    }
+  }
+  return {
+    errorMessage: cleanDiagnosticText(cause),
+  }
+}
+
 function safeError(error) {
   if (!error) return {}
-  return {
-    errorName: error instanceof Error ? error.name : undefined,
-    errorMessage: error instanceof Error ? error.message : String(error),
-    errorCode: typeof error === 'object' && error ? error.code : undefined,
+  const safe = {
+    errorName: error instanceof Error ? cleanDiagnosticText(error.name) : undefined,
+    errorMessage: error instanceof Error ? cleanDiagnosticText(error.message) : cleanDiagnosticText(error),
+    errorCode: errorCode(error),
   }
+  const cause = safeErrorCause(error)
+  if (cause) safe.cause = cause
+  return safe
 }
 
 function cleanValue(value) {
   if (value === undefined || value === null || value === '') return undefined
-  return value
+  return typeof value === 'string' ? cleanDiagnosticText(value) : value
 }
 
 function isSensitiveField(key) {

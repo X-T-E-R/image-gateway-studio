@@ -45,5 +45,14 @@ export default defineConfig(({ command }) => {
             }
           : undefined,
     },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            return id.includes('node_modules') ? 'vendor' : undefined
+          },
+        },
+      },
+    },
   }
 })

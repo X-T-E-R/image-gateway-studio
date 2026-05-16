@@ -77,6 +77,68 @@ function normalizeStringArray(value: unknown, fallback: string[]): string[] {
     : fallback
 }
 
+export type NormalizedManagedGatewayGroup = NonNullable<AppSettings['managedGatewayGroups']>[number]
+export type NormalizedManagedPromptTemplate = NonNullable<AppSettings['managedPromptTemplates']>[number]
+
+function normalizeManagedList(input: unknown): Array<Record<string, unknown>> {
+  return Array.isArray(input) ? input.filter(isRecord) : []
+}
+
+function normalizeManagedEntityId(input: unknown): string {
+  if (typeof input === 'string' || typeof input === 'number') return String(input).trim()
+  return ''
+}
+
+function normalizeManagedGatewayProfile(input: unknown): NormalizedManagedGatewayGroup['gatewayProfile'] | undefined {
+  if (!isRecord(input)) return undefined
+  const apiMode = input.apiMode === 'responses' || input.apiMode === 'both' ? input.apiMode : 'images'
+  return {
+    model: typeof input.model === 'string' ? input.model : undefined,
+    timeout: typeof input.timeout === 'number' ? input.timeout : undefined,
+    apiMode,
+  }
+}
+
+export function normalizeManagedGatewayGroups(input: unknown): NormalizedManagedGatewayGroup[] {
+  return normalizeManagedList(input)
+    .map((item, index): NormalizedManagedGatewayGroup | null => {
+      const id = normalizeManagedEntityId(item.id)
+      if (!id) return null
+      return {
+        id,
+        name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : `渠道 ${index + 1}`,
+        description: typeof item.description === 'string' ? item.description : '',
+        enabled: item.enabled === false || item.enabled === 0 ? false : true,
+        gatewayProfile: normalizeManagedGatewayProfile(item.gatewayProfile),
+      }
+    })
+    .filter((item): item is NormalizedManagedGatewayGroup => Boolean(item))
+}
+
+export function normalizeManagedPromptTemplates(input: unknown): NormalizedManagedPromptTemplate[] {
+  return normalizeManagedList(input)
+    .map((item, index): NormalizedManagedPromptTemplate | null => {
+      const id = normalizeManagedEntityId(item.id)
+      if (!id) return null
+      const scope: NormalizedManagedPromptTemplate['scope'] = item.scope === 'user' ? 'user' : 'shared'
+      return {
+        id,
+        scope,
+        name: typeof item.name === 'string' && item.name.trim()
+          ? item.name.trim()
+          : `${scope === 'shared' ? '共享模板' : '个人模板'} ${index + 1}`,
+        body: typeof item.body === 'string' ? item.body : item.body == null ? '' : String(item.body),
+        enabled: item.enabled === false || item.enabled === 0 ? false : true,
+      }
+    })
+    .filter((item): item is NormalizedManagedPromptTemplate => Boolean(item))
+}
+
+function normalizeManagedSelectionId(input: unknown, items: Array<{ id: string, enabled?: boolean }>): string {
+  const id = normalizeManagedEntityId(input)
+  return id && items.some((item) => item.id === id && item.enabled !== false) ? id : ''
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
@@ -432,6 +494,8 @@ export function normalizeSettings(input: Partial<AppSettings> | unknown): AppSet
     ? record.activeProfileId
     : profiles[0].id
   const active = profiles.find((p) => p.id === activeProfileId) ?? profiles[0]
+  const managedGatewayGroups = normalizeManagedGatewayGroups(record.managedGatewayGroups)
+  const managedPromptTemplates = normalizeManagedPromptTemplates(record.managedPromptTemplates)
 
   return {
     baseUrl: active.baseUrl,
@@ -450,6 +514,10 @@ export function normalizeSettings(input: Partial<AppSettings> | unknown): AppSet
     enterSubmit: typeof record.enterSubmit === 'boolean' ? record.enterSubmit : false,
     profiles,
     activeProfileId,
+    managedGatewayGroups,
+    selectedManagedGatewayGroupId: normalizeManagedSelectionId(record.selectedManagedGatewayGroupId, managedGatewayGroups),
+    managedPromptTemplates,
+    selectedPromptTemplateId: normalizeManagedSelectionId(record.selectedPromptTemplateId, managedPromptTemplates),
   }
 }
 

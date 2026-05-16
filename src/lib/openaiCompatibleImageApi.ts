@@ -77,10 +77,14 @@ function normalizeImageApiPayload(value: unknown): ImageApiResponse {
   return { data: [] }
 }
 
-function createRequestHeaders(profile: ApiProfile): Record<string, string> {
-  return {
+function createRequestHeaders(profile: ApiProfile, opts?: Pick<CallApiOptions, 'managedGatewayGroupId'>): Record<string, string> {
+  const headers: Record<string, string> = {
     Authorization: `Bearer ${profile.apiKey}`,
   }
+  if (isManagedGatewayProfile(profile) && opts?.managedGatewayGroupId) {
+    headers['x-provider-group-id'] = opts.managedGatewayGroupId
+  }
+  return headers
 }
 
 function createProfileAbortController(profile: ApiProfile): {
@@ -106,7 +110,6 @@ function createProfileAbortController(profile: ApiProfile): {
 function createResponsesImageTool(
   params: TaskParams,
   isEdit: boolean,
-  profile: ApiProfile,
   maskDataUrl?: string,
 ): Record<string, unknown> {
   const tool: Record<string, unknown> = {
@@ -116,7 +119,7 @@ function createResponsesImageTool(
     output_format: params.output_format,
   }
 
-  if (!profile.codexCli) {
+  if (params.quality && params.quality !== 'auto') {
     tool.quality = params.quality
   }
 
@@ -135,7 +138,6 @@ function createResponsesImageTool(
 
 function createResponsesInput(prompt: string, inputImageDataUrls: string[]): unknown {
   const text = `${PROMPT_REWRITE_GUARD_PREFIX}\n${prompt}`
-  if (!inputImageDataUrls.length) return text
 
   return [
     {
@@ -297,7 +299,7 @@ async function callImagesApiSingle(opts: CallApiOptions, profile: ApiProfile, cu
   const mime = MIME_MAP[params.output_format] || 'image/png'
   const proxyConfig = readClientDevProxyConfig()
   const useApiProxy = shouldUseApiProxy(profile.apiProxy, proxyConfig)
-  const requestHeaders = createRequestHeaders(profile)
+  const requestHeaders = createRequestHeaders(profile, opts)
   const paths = createOpenAICompatiblePaths(customProvider)
 
   const { controller, clearProfileTimeout } = createProfileAbortController(profile)
@@ -563,7 +565,7 @@ async function extractCustomImages(payload: unknown, result: CustomProviderResul
 
 async function submitCustomRequest(mapping: CustomProviderSubmitMapping, opts: CallApiOptions, profile: ApiProfile, controller: AbortController): Promise<unknown> {
   const proxyConfig = readClientDevProxyConfig()
-  const requestHeaders = createRequestHeaders(profile)
+  const requestHeaders = createRequestHeaders(profile, opts)
   const context = createCustomProviderContext(opts, profile)
   const method = mapping.method ?? 'POST'
   const contentType = mapping.contentType ?? 'json'
@@ -742,7 +744,7 @@ async function callResponsesImageApiSingle(opts: CallApiOptions, profile: ApiPro
   const mime = MIME_MAP[params.output_format] || 'image/png'
   const proxyConfig = readClientDevProxyConfig()
   const useApiProxy = shouldUseApiProxy(profile.apiProxy, proxyConfig)
-  const requestHeaders = createRequestHeaders(profile)
+  const requestHeaders = createRequestHeaders(profile, opts)
   const { controller, clearProfileTimeout } = createProfileAbortController(profile)
 
   try {
@@ -758,7 +760,7 @@ async function callResponsesImageApiSingle(opts: CallApiOptions, profile: ApiPro
     const body = {
       model: profile.model,
       input: createResponsesInput(prompt, inputImageDataUrls),
-      tools: [createResponsesImageTool(params, inputImageDataUrls.length > 0, profile, opts.maskDataUrl)],
+      tools: [createResponsesImageTool(params, inputImageDataUrls.length > 0, opts.maskDataUrl)],
       tool_choice: 'required',
     }
 

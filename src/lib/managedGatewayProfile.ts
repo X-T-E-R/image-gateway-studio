@@ -12,6 +12,12 @@ export type ManagedGatewayProfileHint = {
   apiMode?: 'images' | 'responses' | 'both'
 }
 
+type ManagedGatewayAuthHints = {
+  gatewayProfile?: ManagedGatewayProfileHint
+  gatewayProfilesByGroup?: Record<string, ManagedGatewayProfileHint> | null
+  gatewayGroups?: Array<{ id?: string | null, gatewayProfile?: ManagedGatewayProfileHint }> | null
+}
+
 const LEGACY_RELATIVE_GATEWAY_BASE_URL = adminApiUrl('/api/gateway/v1')
 
 export function isManagedGatewayProfile(profile: ApiProfile | null | undefined) {
@@ -27,9 +33,20 @@ export function isManagedGatewayProfileActive(settings: AppSettings) {
   return isManagedGatewayProfile(active)
 }
 
+export function resolveManagedGatewayProfileHint(
+  auth: ManagedGatewayAuthHints,
+  selectedGroupId?: string | null,
+): ManagedGatewayProfileHint | undefined {
+  const groupId = String(selectedGroupId || '').trim()
+  if (!groupId) return auth.gatewayProfile
+  const explicitGroupHint = auth.gatewayProfilesByGroup?.[groupId]
+  if (explicitGroupHint) return explicitGroupHint
+  return auth.gatewayGroups?.find((group) => String(group?.id || '').trim() === groupId)?.gatewayProfile
+}
+
 export function buildManagedGatewaySettings(
   settings: AppSettings,
-  hint: ManagedGatewayProfileHint = {},
+  hint: ManagedGatewayProfileHint | undefined = {},
 ): { settings: AppSettings, changed: boolean } {
   const normalized = normalizeSettings(settings)
   const existing = normalized.profiles.find((profile) => profile.id === MANAGED_GATEWAY_PROFILE_ID)

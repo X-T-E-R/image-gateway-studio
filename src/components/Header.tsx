@@ -3,6 +3,7 @@ import { useStore } from '../store'
 import { useVersionCheck } from '../hooks/useVersionCheck'
 import { useTooltip } from '../hooks/useTooltip'
 import { dismissAllTooltips } from '../lib/tooltipDismiss'
+import type { ManagedUser } from '../lib/adminApi'
 import ViewportTooltip from './ViewportTooltip'
 import HelpModal from './HelpModal'
 
@@ -16,13 +17,18 @@ function isInstalledPwa() {
   return window.matchMedia('(display-mode: standalone)').matches || nav.standalone === true
 }
 
-export default function Header() {
+function formatQuota(user: ManagedUser) {
+  return user.quotaLimit == null ? `${user.quotaUsed} / ∞` : `${user.quotaUsed} / ${user.quotaLimit}`
+}
+
+export default function Header(props: { managedUser?: ManagedUser | null, onManagedLogout?: () => void | Promise<void>, logoutBusy?: boolean }) {
   const setShowSettings = useStore((s) => s.setShowSettings)
   const setConfirmDialog = useStore((s) => s.setConfirmDialog)
   const { hasUpdate, latestRelease, dismiss } = useVersionCheck()
   const [showHelp, setShowHelp] = useState(false)
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null)
   const [isPwaInstalled, setIsPwaInstalled] = useState(isInstalledPwa)
+  const [localLogoutBusy, setLocalLogoutBusy] = useState(false)
 
   const installTooltip = useTooltip()
   const helpTooltip = useTooltip()
@@ -85,6 +91,18 @@ export default function Header() {
     }
   }
 
+  const handleLogoutClick = async () => {
+    if (!props.onManagedLogout) return
+    setLocalLogoutBusy(true)
+    try {
+      await props.onManagedLogout()
+    } finally {
+      setLocalLogoutBusy(false)
+    }
+  }
+
+  const logoutBusy = props.logoutBusy || localLogoutBusy
+
   return (
     <>
       <header data-no-drag-select className="safe-area-top fixed top-0 left-0 right-0 z-40 bg-white/80 dark:bg-gray-950/80 backdrop-blur border-b border-gray-200 dark:border-white/[0.08]">
@@ -92,12 +110,12 @@ export default function Header() {
           <div className="flex-1 min-w-0 pr-2">
             <h1 className="inline-flex items-start relative">
               <a
-                href="https://github.com/CookSleep/gpt_image_playground"
+                href="https://github.com/X-T-E-R/image-gateway-studio"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-[17px] sm:text-lg font-bold tracking-tight text-gray-800 dark:text-gray-100 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
               >
-                GPT Image Playground
+                Image Gateway Studio
               </a>
               {hasUpdate && latestRelease && (
                 <a
@@ -114,6 +132,21 @@ export default function Header() {
             </h1>
           </div>
           <div className="flex items-center gap-1 shrink-0">
+            {props.managedUser && (
+              <div className="hidden items-center gap-2 rounded-xl border border-gray-200/70 bg-white/70 px-2.5 py-1.5 text-xs text-gray-600 shadow-sm dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-300 sm:flex">
+                <span className="max-w-[10rem] truncate" title={props.managedUser.email}>{props.managedUser.email}</span>
+                <span className="text-gray-300 dark:text-gray-600">·</span>
+                <span title="账号额度">额度 {formatQuota(props.managedUser)}</span>
+              </div>
+            )}
+            {props.managedUser?.role === 'admin' && (
+              <a
+                href="/admin"
+                className="inline-flex rounded-lg px-2.5 py-2 text-xs font-semibold text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 dark:text-gray-300 dark:hover:bg-gray-900 dark:hover:text-white"
+              >
+                管理员面板
+              </a>
+            )}
             {!isPwaInstalled && (
               <div
                 className="relative"
@@ -209,6 +242,17 @@ export default function Header() {
                 设置
               </ViewportTooltip>
             </div>
+            {props.managedUser && props.onManagedLogout && (
+              <button
+                type="button"
+                disabled={logoutBusy}
+                onClick={() => void handleLogoutClick()}
+                className="rounded-lg px-2.5 py-2 text-xs font-semibold text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 disabled:cursor-not-allowed disabled:opacity-50 dark:text-gray-300 dark:hover:bg-gray-900 dark:hover:text-white"
+                aria-label="退出登录"
+              >
+                退出
+              </button>
+            )}
           </div>
         </div>
       </header>

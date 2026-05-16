@@ -11,6 +11,8 @@ import {
   importCustomProviderDefinitionFromJson,
   importCustomProviderSettingsFromJson,
   mergeImportedSettings,
+  normalizeManagedGatewayGroups,
+  normalizeManagedPromptTemplates,
   normalizeSettings,
   switchApiProfileProvider,
 } from './apiProfiles'
@@ -354,6 +356,56 @@ describe('mergeImportedSettings', () => {
       apiKey: 'custom-key',
       model: 'custom-model',
     })
+  })
+})
+
+describe('managed settings normalization', () => {
+  it('drops invalid template records and fills safe defaults for legacy shapes', () => {
+    const templates = normalizeManagedPromptTemplates([
+      null,
+      { id: 12, scope: 'user', name: '', body: 42, enabled: 0 },
+      { id: 'shared-1', scope: 'shared', body: '{{prompt}}' },
+      { name: 'missing id', body: 'ignored' },
+    ])
+
+    expect(templates).toEqual([
+      {
+        id: '12',
+        scope: 'user',
+        name: '个人模板 1',
+        body: '42',
+        enabled: false,
+      },
+      {
+        id: 'shared-1',
+        scope: 'shared',
+        name: '共享模板 2',
+        body: '{{prompt}}',
+        enabled: true,
+      },
+    ])
+  })
+
+  it('normalizes groups and clears selections that no longer point to enabled records', () => {
+    const settings = normalizeSettings({
+      managedGatewayGroups: [
+        { id: 'disabled-group', name: 'Disabled', enabled: false },
+        { id: 99, description: 'legacy id' },
+      ],
+      selectedManagedGatewayGroupId: 'disabled-group',
+      managedPromptTemplates: [
+        { id: 'disabled-template', name: 'Disabled', enabled: false },
+        { id: 'ok-template', name: 'OK', body: '{{prompt}}' },
+      ],
+      selectedPromptTemplateId: 'missing-template',
+    })
+
+    expect(settings.managedGatewayGroups).toEqual(normalizeManagedGatewayGroups([
+      { id: 'disabled-group', name: 'Disabled', enabled: false },
+      { id: 99, description: 'legacy id' },
+    ]))
+    expect(settings.selectedManagedGatewayGroupId).toBe('')
+    expect(settings.selectedPromptTemplateId).toBe('')
   })
 })
 

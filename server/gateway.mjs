@@ -4,6 +4,7 @@ import {
   isRetryableStatus,
   nowIso,
   requestModeForGatewayPath,
+  sanitizePersistedError,
   sortProvidersForRouting,
   withJsonModelOverride,
 } from './core.mjs'
@@ -17,6 +18,7 @@ import {
   getRoutingProviders,
   markGatewayJobRunning,
   normalizePositiveInt,
+  resolveGatewayGroupForUser,
   touchGatewayJob,
 } from './db.mjs'
 import {
@@ -32,16 +34,11 @@ const QUEUE_HEARTBEAT_MS = 1000
 const ROUTE_LEASE_GRACE_MS = 30_000
 const QUEUE_STALE_SECONDS = normalizePositiveInt(process.env.GATEWAY_QUEUE_STALE_SECONDS, 15 * 60, 24 * 60 * 60)
 const QUEUE_WAIT_TIMEOUT_MS = normalizePositiveInt(process.env.GATEWAY_QUEUE_WAIT_TIMEOUT_SECONDS, 15 * 60, 24 * 60 * 60) * 1000
-
-const BLOCKED_FORWARD_HEADERS = new Set([
-  'host',
-  'connection',
-  'content-length',
-  'cookie',
-  'authorization',
-  'origin',
-  'referer',
-])
+const UPSTREAM_IDLE_DISCONNECT_MIN_MS = 55_000
+const UPSTREAM_IDLE_DISCONNECT_MAX_MS = 75_000
+const UPSTREAM_IDLE_DISCONNECT_HINT_CODE = 'upstream_idle_disconnect_suspected'
+const UPSTREAM_IDLE_DISCONNECT_HINT = '上游连接在约 60 秒无响应后断开，疑似网络/CDN/反向代理空闲超时。请稍后重试，并把 requestId 提供给管理员排查；长耗时生成建议改用 Responses SSE 通道、绕过会断开的代理，或调整上游代理的 idle/read timeout。'
+const SIZE_PROMPT_SUFFIX_PREFIX = 'Output size instruction: use size'
 
 function headersWithRequestId(headers, requestId) {
   return {
@@ -62,6 +59,19 @@ function classifyUpstreamError(error, requestSignal) {
   if (abortSource) return abortSource
   if (error instanceof Error && error.name === 'AbortError') return 'upstream_abort'
   return 'upstream_fetch_error'
+}
+
+function upstreamDisconnectHintCode({ abortSource, forcedResponsesStream, headerReceived, latencyMs }) {
+  if (abortSource !== 'upstream_fetch_error') return ''
+  if (forcedResponsesStream || headerReceived) return ''
+  if (latencyMs < UPSTREAM_IDLE_DISCONNECT_MIN_MS || latencyMs > UPSTREAM_IDLE_DISCONNECT_MAX_MS) return ''
+  return UPSTREAM_IDLE_DISCONNECT_HINT_CODE
+}
+
+function upstreamFailureBody({ error, code, requestId, hint }) {
+  const body = { error, code, requestId }
+  if (hint) body.hint = hint
+  return Buffer.from(JSON.stringify(body))
 }
 
 function shouldLogRouteWait(options, waitReason) {
@@ -93,13 +103,8 @@ function buildUpstreamUrl(provider, gatewayPath) {
   return `${base}/${gatewayPath.replace(/^\/+/, '')}`
 }
 
-function forwardHeaders(req, contentType) {
+function buildUpstreamHeaders(contentType) {
   const headers = {}
-  for (const [key, value] of Object.entries(req.headers)) {
-    if (BLOCKED_FORWARD_HEADERS.has(key.toLowerCase())) continue
-    if (Array.isArray(value)) headers[key] = value.join(', ')
-    else if (value != null) headers[key] = value
-  }
   headers.authorization = ''
   if (contentType) headers['content-type'] = contentType
   return headers
@@ -113,6 +118,12 @@ function setHeaderCaseInsensitive(headers, name, value) {
   headers[name] = value
 }
 
+function setHeaderCaseInsensitiveIfAbsent(headers, name, value) {
+  const lowerName = name.toLowerCase()
+  if (Object.keys(headers).some((key) => key.toLowerCase() === lowerName)) return
+  headers[name] = value
+}
+
 function isJsonContentType(contentType) {
   return String(contentType || '').toLowerCase().includes('application/json')
 }
@@ -120,6 +131,135 @@ function isJsonContentType(contentType) {
 function isEventStreamContentType(contentType) {
   const normalized = String(contentType || '').toLowerCase()
   return normalized.includes('event-stream')
+}
+
+function gcd(a, b) {
+  let x = Math.abs(Math.trunc(a))
+  let y = Math.abs(Math.trunc(b))
+  while (y) {
+    const next = x % y
+    x = y
+    y = next
+  }
+  return x || 1
+}
+
+export function deriveAspectRatio(size) {
+  const text = String(size || '').trim()
+  const match = text.match(/^(\d+)\s*x\s*(\d+)$/i)
+  if (!match) return 'auto'
+  const width = Number(match[1])
+  const height = Number(match[2])
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 'auto'
+  const divisor = gcd(width, height)
+  return `${width / divisor}:${height / divisor}`
+}
+
+function sizePromptSuffix(size) {
+  const normalizedSize = String(size || '').trim() || 'auto'
+  return `\n\n${SIZE_PROMPT_SUFFIX_PREFIX} ${normalizedSize} and aspect ratio ${deriveAspectRatio(normalizedSize)}.`
+}
+
+function appendToPromptText(prompt, size) {
+  const text = String(prompt || '')
+  const suffix = sizePromptSuffix(size)
+  return text.includes(SIZE_PROMPT_SUFFIX_PREFIX) ? text : `${text}${suffix}`
+}
+
+function appendPromptInstructionToResponses(payload, size) {
+  if (typeof payload.input === 'string') {
+    payload.input = appendToPromptText(payload.input, size)
+    return
+  }
+  if (Array.isArray(payload.input)) {
+    for (const message of payload.input) {
+      if (!message || typeof message !== 'object') continue
+      if (typeof message.content === 'string') {
+        message.content = appendToPromptText(message.content, size)
+        return
+      }
+      if (Array.isArray(message.content)) {
+        for (const item of message.content) {
+          if (!item || typeof item !== 'object') continue
+          if ((item.type === 'input_text' || item.type === 'text') && typeof item.text === 'string') {
+            item.text = appendToPromptText(item.text, size)
+            return
+          }
+        }
+      }
+    }
+  }
+  payload.input = [
+    ...(Array.isArray(payload.input) ? payload.input : []),
+    { role: 'user', content: [{ type: 'input_text', text: sizePromptSuffix(size).trim() }] },
+  ]
+}
+
+function appendPromptInstructionToJson(gatewayPath, bodyWithModel) {
+  if (!isJsonContentType(bodyWithModel.contentType)) return bodyWithModel
+  let payload
+  try {
+    payload = JSON.parse(Buffer.from(bodyWithModel.body).toString('utf8'))
+  } catch {
+    return bodyWithModel
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return bodyWithModel
+
+  if (gatewayPath === 'images/generations' || gatewayPath === 'images/edits') {
+    payload.prompt = appendToPromptText(payload.prompt, payload.size)
+  } else if (gatewayPath === 'responses') {
+    const imageTool = Array.isArray(payload.tools)
+      ? payload.tools.find((tool) => tool && typeof tool === 'object' && tool.type === 'image_generation')
+      : null
+    appendPromptInstructionToResponses(payload, imageTool?.size || payload.size)
+  }
+  return { ...bodyWithModel, body: Buffer.from(JSON.stringify(payload)), contentType: 'application/json' }
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function findMultipartFieldRange(text, name) {
+  const dispositionMatch = new RegExp(
+    `Content-Disposition:[^\\r\\n]*name="${escapeRegExp(name)}"[^\\r\\n]*`,
+    'i',
+  ).exec(text)
+  if (!dispositionMatch) return null
+  const crlfHeaderEnd = text.indexOf('\r\n\r\n', dispositionMatch.index)
+  const lfHeaderEnd = text.indexOf('\n\n', dispositionMatch.index)
+  const usesCrlf = crlfHeaderEnd >= 0 && (lfHeaderEnd < 0 || crlfHeaderEnd <= lfHeaderEnd)
+  const headerEnd = usesCrlf ? crlfHeaderEnd : lfHeaderEnd
+  if (headerEnd < 0) return null
+  const valueStart = headerEnd + (usesCrlf ? 4 : 2)
+  const valueEndMatch = /\r?\n--/.exec(text.slice(valueStart))
+  if (!valueEndMatch) return null
+  const valueEnd = valueStart + valueEndMatch.index
+  return {
+    start: valueStart,
+    end: valueEnd,
+    value: text.slice(valueStart, valueEnd),
+  }
+}
+
+function readMultipartField(text, name) {
+  return findMultipartFieldRange(text, name)?.value.trim() || ''
+}
+
+function appendPromptInstructionToMultipart(bodyWithModel) {
+  if (!String(bodyWithModel.contentType || '').toLowerCase().includes('multipart/form-data')) return bodyWithModel
+  const text = Buffer.from(bodyWithModel.body).toString('latin1')
+  const size = readMultipartField(text, 'size') || 'auto'
+  const promptRange = findMultipartFieldRange(text, 'prompt')
+  if (!promptRange || !promptRange.value) return bodyWithModel
+  const updatedPrompt = appendToPromptText(promptRange.value, size)
+  const updatedText = `${text.slice(0, promptRange.start)}${updatedPrompt}${text.slice(promptRange.end)}`
+  return { ...bodyWithModel, body: Buffer.from(updatedText, 'latin1') }
+}
+
+export function appendSizeInstructionToUpstreamBody(gatewayPath, bodyWithModel) {
+  if (isJsonContentType(bodyWithModel.contentType)) return appendPromptInstructionToJson(gatewayPath, bodyWithModel)
+  return appendPromptInstructionToMultipart(bodyWithModel)
 }
 
 function clampResponsesPartialImages(value) {
@@ -384,7 +524,7 @@ function logUsage(db, event) {
     event.success ? 1 : 0,
     event.units || 0,
     event.latencyMs || 0,
-    String(event.error || '').slice(0, 1000),
+    sanitizePersistedError(event.error, { code: event.errorCode, httpStatus: event.httpStatus }).slice(0, 1000),
     nowIso(),
   )
 }
@@ -542,7 +682,7 @@ function reserveRouteSlot(db, jobId, requestMode, excludedKeyIds, options = {}) 
     }
 
     let eligibleKeyCount = 0
-    const providers = sortProvidersForRouting(getRoutingProviders(db), requestMode)
+    const providers = sortProvidersForRouting(getRoutingProviders(db, process.env.APP_SECRET || '', { groupId: options.groupId }), requestMode)
     for (const provider of providers) {
       const providerKeys = (provider.keys || []).filter((key) => key.enabled !== false && key.secret)
       const providerCap = providerCapacity(provider, providerKeys)
@@ -694,6 +834,7 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
   }
 
   const contentType = req.headers['content-type'] || ''
+  const groupId = resolveGatewayGroupForUser(db, user, req.headers['x-provider-group-id'] || req.headers['X-Provider-Group-Id'])
   const units = estimateUnits(contentType, bodyBuffer)
   reserveQuota(db, user.id, units)
   const queueSettings = getGatewayQueueSettings(db)
@@ -735,6 +876,7 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
         staleSeconds: options.staleSeconds,
         requestId,
         requestStartedAt,
+        groupId,
       })
       if (!route || route.state === 'no_routes' || route.state === 'no_job') break
       if (route.state === 'cancelled') throw httpError(499, 'Gateway request was cancelled', 'cancelled')
@@ -745,15 +887,22 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
       throwIfAborted(options.signal)
 
       const upstreamUrl = buildUpstreamUrl(provider, gatewayPath)
+      const baseBodyWithModel = provider.appendSizeToPrompt
+        ? appendSizeInstructionToUpstreamBody(gatewayPath, withJsonModelOverride(contentType, bodyBuffer, provider.model))
+        : withJsonModelOverride(contentType, bodyBuffer, provider.model)
       const bodyWithModel = prepareResponsesStreamRequest(
         provider,
         gatewayPath,
-        withJsonModelOverride(contentType, bodyBuffer, provider.model),
+        baseBodyWithModel,
       )
-      const headers = forwardHeaders(req, bodyWithModel.contentType)
+      const headers = buildUpstreamHeaders(bodyWithModel.contentType)
       headers.authorization = `Bearer ${key.secret}`
       if (bodyWithModel.forcedResponsesStream) {
         setHeaderCaseInsensitive(headers, 'accept', 'text/event-stream')
+        setHeaderCaseInsensitiveIfAbsent(headers, 'chatgpt-account-id', '')
+        setHeaderCaseInsensitiveIfAbsent(headers, 'version', '0.122.0')
+        setHeaderCaseInsensitiveIfAbsent(headers, 'originator', 'codex_cli_rs')
+        setHeaderCaseInsensitiveIfAbsent(headers, 'session_id', `gpt-playground-${job.id}`)
       }
 
       const startedAt = Date.now()
@@ -840,6 +989,13 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
         const latencyMs = Date.now() - startedAt
         releaseRouteLease(db, leaseId)
         const abortSource = classifyUpstreamError(error, options.signal)
+        const headerReceived = Boolean(upstreamResponse)
+        const disconnectHintCode = upstreamDisconnectHintCode({
+          abortSource,
+          forcedResponsesStream: bodyWithModel.forcedResponsesStream,
+          headerReceived,
+          latencyMs,
+        })
         gatewayDebugLog('gateway.upstream.error', {
           requestId,
           jobId: job.id,
@@ -850,6 +1006,8 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
           latencyMs,
           elapsedMs: gatewayElapsedMs(requestStartedAt),
           abortSource,
+          headerReceived,
+          disconnectHintCode,
           providerTimeoutSeconds: error?.gatewayProviderTimeoutSeconds,
           ...safeProviderFields(provider, key),
           ...safeErrorFields(error),
@@ -866,12 +1024,19 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
           units: 0,
           latencyMs,
           error: error instanceof Error ? error.message : String(error),
+          errorCode: abortSource,
         })
         const isTimeout = abortSource === 'provider_timeout' || abortSource === 'upstream_abort'
+        const code = disconnectHintCode || abortSource
         lastFailure = {
           status: isTimeout ? 504 : 502,
           headers: headersWithRequestId({ 'content-type': 'application/json' }, requestId),
-          body: Buffer.from(JSON.stringify({ error: isTimeout ? 'Upstream request timed out' : 'Upstream request failed' })),
+          body: upstreamFailureBody({
+            error: isTimeout ? 'Upstream request timed out' : 'Upstream request failed',
+            code,
+            requestId,
+            hint: disconnectHintCode === UPSTREAM_IDLE_DISCONNECT_HINT_CODE ? UPSTREAM_IDLE_DISCONNECT_HINT : '',
+          }),
         }
         lastFailureClass = abortSource
         continue
@@ -905,14 +1070,15 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
         success: ok,
         units: ok ? units : 0,
         latencyMs,
-        error: ok ? '' : payload.toString('utf8').slice(0, 1000),
+        error: ok ? '' : payload.toString('utf8'),
+        errorCode: ok ? '' : `upstream_http_${upstreamResponse.status}`,
       })
 
       if (ok || !isRetryableStatus(upstreamResponse.status)) {
         finishGatewayJob(db, job.id, {
           status: ok ? 'succeeded' : 'failed',
           httpStatus: upstreamResponse.status,
-          error: ok ? '' : payload.toString('utf8').slice(0, 1000),
+          error: ok ? '' : `upstream_http_${upstreamResponse.status}`,
         })
         gatewayDebugLog(ok ? 'gateway.job.finish' : 'gateway.job.failure', {
           requestId,
@@ -955,7 +1121,7 @@ export async function proxyGatewayRequest(db, req, bodyBuffer, user, gatewayPath
     finishGatewayJob(db, job.id, {
       status: 'failed',
       httpStatus: lastFailure?.status,
-      error: lastFailure ? lastFailure.body.toString('utf8').slice(0, 1000) : 'No enabled provider keys are available',
+      error: lastFailure ? `upstream_http_${lastFailure.status}` : 'no_route',
     })
     gatewayDebugLog('gateway.job.failure', {
       requestId,
